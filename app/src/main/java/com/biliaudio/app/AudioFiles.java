@@ -26,6 +26,7 @@ import java.util.function.IntConsumer;
 
 final class AudioFiles {
     static final int ASR_RATE = 16000;
+    static final int ASR_WINDOW_STEP_MS = 17000;
     private static final int COMPACT_BITRATE = 24_000;
     private static final int WINDOW_OVERLAP = ASR_RATE;
 
@@ -420,7 +421,20 @@ final class AudioFiles {
         decode(file, 0, Integer.MAX_VALUE, callback);
     }
 
+    static void decodeFromWindow(File file, int start, WindowCallback callback) throws IOException {
+        if (start > 0 && start % ASR_WINDOW_STEP_MS == 0
+                && decode(file, start - 1000, Integer.MAX_VALUE, start, callback)) {
+            return;
+        }
+        decode(file, callback);
+    }
+
     private static void decode(File file, int start, int end, WindowCallback callback) throws IOException {
+        decode(file, start, end, 0, callback);
+    }
+
+    private static boolean decode(File file, int start, int end, int window, WindowCallback callback)
+            throws IOException {
         MediaExtractor extractor = new MediaExtractor();
         MediaCodec decoder = null;
         boolean started = false;
@@ -428,10 +442,14 @@ final class AudioFiles {
             extractor.setDataSource(file.getPath());
             int index = audioTrack(extractor);
             extractor.selectTrack(index);
+            MediaFormat format = extractor.getTrackFormat(index);
+            if (window > 0 && (extractor.getSampleTime() != 0
+                    || !MediaFormat.MIMETYPE_AUDIO_AAC.equals(format.getString(MediaFormat.KEY_MIME)))) {
+                return false;
+            }
             if (start > 0) {
                 extractor.seekTo(start * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
             }
-            MediaFormat format = extractor.getTrackFormat(index);
             decoder = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME));
             decoder.configure(format, null, null, 0);
             decoder.start();
@@ -468,14 +486,30 @@ final class AudioFiles {
                     idle = 0;
                     readEos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                     if (info.size > 0) {
-                        if (resampler == null) {
-                            int origin = start == 0 ? 0 : (int) (info.presentationTimeUs / 1000);
-                            resampler = new Resampler(callback, origin);
-                            resampler.setFormat(format);
-                        }
                         ByteBuffer buffer = decoder.getOutputBuffer(output).order(ByteOrder.nativeOrder());
                         buffer.position(info.offset);
                         buffer.limit(info.offset + info.size);
+                        if (resampler == null) {
+                            int origin = start == 0 ? 0 : (int) (info.presentationTimeUs / 1000);
+                            if (window > 0) {
+                                int rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                                int frameBytes = Resampler.frameBytes(format);
+                                long skip = Math.round((window * 1000L - info.presentationTimeUs)
+                                        * (rate / 1_000_000d));
+                                if (skip < 0) {
+                                    decoder.releaseOutputBuffer(output, false);
+                                    return false;
+                                }
+                                if (skip >= buffer.remaining() / frameBytes) {
+                                    decoder.releaseOutputBuffer(output, false);
+                                    continue;
+                                }
+                                buffer.position(info.offset + (int) skip * frameBytes);
+                                origin = window;
+                            }
+                            resampler = new Resampler(callback, origin, window > 0);
+                            resampler.setFormat(format);
+                        }
                         resampler.read(buffer);
                     }
                     decoder.releaseOutputBuffer(output, false);
@@ -486,6 +520,7 @@ final class AudioFiles {
             if (resampler != null) {
                 resampler.finish();
             }
+            return true;
         } catch (RuntimeException exception) {
             throw new IOException("音频解码失败。", exception);
         } finally {
@@ -510,9 +545,10 @@ final class AudioFiles {
     }
 
     private static final class Resampler {
-        private final float[] window = new float[ASR_RATE * 18];
+        private final float[] window = new float[ASR_RATE * ASR_WINDOW_STEP_MS / 1000 + WINDOW_OVERLAP];
         private final WindowCallback callback;
         private final int origin;
+        private final boolean resumed;
         private int sampleRate;
         private int channels;
         private boolean floating;
@@ -522,16 +558,26 @@ final class AudioFiles {
         private int filled;
         private long windowStart;
 
-        Resampler(WindowCallback callback, int origin) {
+        Resampler(WindowCallback callback, int origin, boolean resumed) {
             this.callback = callback;
             this.origin = origin;
+            this.resumed = resumed;
+        }
+
+        static int frameBytes(MediaFormat format) {
+            return format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    * (pcmFloat(format) ? Float.BYTES : Short.BYTES);
+        }
+
+        private static boolean pcmFloat(MediaFormat format) {
+            return format.containsKey(MediaFormat.KEY_PCM_ENCODING)
+                    && format.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT;
         }
 
         void setFormat(MediaFormat format) {
             sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
             channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-            floating = format.containsKey(MediaFormat.KEY_PCM_ENCODING)
-                    && format.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT;
+            floating = pcmFloat(format);
         }
 
         void read(ByteBuffer buffer) throws IOException {
@@ -560,7 +606,7 @@ final class AudioFiles {
         }
 
         void finish() throws IOException {
-            if (filled > 0 && (windowStart == 0 || filled > WINDOW_OVERLAP)) {
+            if (filled > 0 && ((!resumed && windowStart == 0) || filled > WINDOW_OVERLAP)) {
                 emit();
             }
         }

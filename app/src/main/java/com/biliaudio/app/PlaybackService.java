@@ -24,6 +24,8 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
+import android.util.LruCache;
 
 import org.json.JSONException;
 
@@ -37,6 +39,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 public final class PlaybackService extends Service {
     static final String PLAY = "play_local";
@@ -50,6 +53,8 @@ public final class PlaybackService extends Service {
     private static final int NOTIFICATION = 702;
     private static final int SEEK_NONE = -1;
     private static final int LISTENING_GAP_MS = 600;
+    private static final int SPEAKER_POLL_MS = 1000;
+    private static final int SPEAKER_END_MARGIN_MS = 2500;
     private static PlaybackService active;
 
     final class LocalBinder extends Binder {
@@ -63,12 +68,18 @@ public final class PlaybackService extends Service {
     private final IBinder binder = new LocalBinder();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService captionWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService speakerWorker = Executors.newSingleThreadExecutor();
     private final AudioAttributes attributes = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
-    private final BroadcastReceiver noisy = new BroadcastReceiver() {
+    private final BroadcastReceiver playbackEvents = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            pause(true);
+            String action = intent.getAction();
+            if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_SCREEN_OFF.equals(action)) {
+                setScreenInteractive(Intent.ACTION_SCREEN_ON.equals(action));
+            } else if (speaker == null) {
+                pause(true);
+            }
         }
     };
 
@@ -81,18 +92,34 @@ public final class PlaybackService extends Service {
     private AudioManager audioManager;
     private AudioFocusRequest focus;
     private MediaPlayer player;
+    private SpeakerPlayback speaker;
+    private SpeakerPlayback.Status speakerStatus;
+    private PowerManager.WakeLock speakerWakeLock;
+    private Future<?> speakerLoad;
+    private long speakerRevision;
+    private long speakerSample;
+    private long speakerStarting;
+    private long renewSpeakerWakeAt;
+    private int speakerErrors;
+    private int speakerPollDelay = SPEAKER_POLL_MS;
+    private boolean speakerChanging;
     private AudioLibrary.Title title;
     private Bitmap cover;
     private AudioLibrary.Part part;
     private AudioLibrary.Analysis analysis;
     private long analysisVersion;
+    private long captionCatalogVersion = -1;
     private CaptionTrack captionTrack;
+    private final LruCache<CaptionKey, CaptionTrack> alignedCaptions = new LruCache<>(8);
     private Future<?> captionWork;
     private long captionGeneration;
     private List<AudioLibrary.Segment> segments;
     private int index;
     private int pendingSeek = SEEK_NONE;
-    private int ticks;
+    private long lastProgressSave;
+    private long lastCaptionRefresh;
+    private boolean playerVisible;
+    private boolean screenInteractive;
     private int heardThrough;
     private int lastObservation = SEEK_NONE;
     private boolean prepared;
@@ -116,6 +143,10 @@ public final class PlaybackService extends Service {
         volume = preferences.getFloat("volume", 1f);
         speed = preferences.getFloat("speed", 1f);
         audioManager = getSystemService(AudioManager.class);
+        PowerManager power = getSystemService(PowerManager.class);
+        screenInteractive = power.isInteractive();
+        speakerWakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "biliaudio:speaker");
+        speakerWakeLock.setReferenceCounted(false);
         notifications = getSystemService(NotificationManager.class);
         notifications.createNotificationChannel(new NotificationChannel(
                 CHANNEL, "本地播放", NotificationManager.IMPORTANCE_LOW));
@@ -133,10 +164,12 @@ public final class PlaybackService extends Service {
             @Override public void onSeekTo(long position) { seek((int) Math.min(Integer.MAX_VALUE, position)); }
         });
         IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(playbackEvents, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
-            registerReceiver(noisy, filter);
+            registerReceiver(playbackEvents, filter);
         }
     }
 
@@ -204,6 +237,7 @@ public final class PlaybackService extends Service {
         analysisVersion = library.analysisVersion(target);
         segments = local;
         index = selected;
+        AudioLibrary.catalogChanged();
         preview = previewing;
         heardThrough = history.heardThrough(part, segment());
         lastObservation = SEEK_NONE;
@@ -216,6 +250,28 @@ public final class PlaybackService extends Service {
         error = "";
         pendingSeek = position;
         wantsPlay = true;
+        if (speaker == null) {
+            prepareLocal();
+        } else {
+            loadSpeaker(position);
+        }
+        session.setActive(true);
+        refresh(true);
+        if (cover == null) {
+            String address = artwork();
+            CoverImages.load(this, address, image -> {
+                if (active == this && hasOutput() && address.equals(artwork()) && cover != image) {
+                    cover = image;
+                    refresh(true);
+                }
+            });
+        }
+        if (!preview && screenInteractive) {
+            captionTrack();
+        }
+    }
+
+    private void prepareLocal() throws IOException {
         player = new MediaPlayer();
         player.setAudioAttributes(attributes);
         player.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
@@ -234,20 +290,6 @@ public final class PlaybackService extends Service {
             }
             return true;
         });
-        session.setActive(true);
-        refresh(true);
-        if (cover == null) {
-            String address = artwork();
-            CoverImages.load(this, address, image -> {
-                if (active == this && player != null && address.equals(artwork()) && cover != image) {
-                    cover = image;
-                    refresh(true);
-                }
-            });
-        }
-        if (!preview) {
-            captionTrack();
-        }
         player.prepareAsync();
     }
 
@@ -262,6 +304,8 @@ public final class PlaybackService extends Service {
             pendingSeek = SEEK_NONE;
             if (wantsPlay) {
                 resume();
+            } else {
+                refresh(false);
             }
         }
     }
@@ -269,6 +313,7 @@ public final class PlaybackService extends Service {
     private void onSeekComplete(MediaPlayer ready) {
         if (player == ready) {
             pendingSeek = SEEK_NONE;
+            saveProgress();
             if (wantsPlay && !playing()) {
                 resume();
             } else if (wantsPlay) {
@@ -280,7 +325,347 @@ public final class PlaybackService extends Service {
         }
     }
 
+    DlnaSpeaker speakerDevice() { return speaker == null ? null : speaker.device(); }
+
+    String speakerName() { return speaker == null ? null : speakerLabel(speaker.device()); }
+
+    void setPlayerVisible(boolean visible) {
+        if (playerVisible == visible) {
+            return;
+        }
+        playerVisible = visible;
+        rescheduleTick();
+    }
+
+    private void setScreenInteractive(boolean interactive) {
+        if (screenInteractive == interactive) {
+            return;
+        }
+        screenInteractive = interactive;
+        setSpeakerAwake(speaker != null && wantsPlay);
+        if (!interactive && captionWork != null && !captionWork.isDone()) {
+            ++captionGeneration;
+            captionWork.cancel(true);
+            captionWork = null;
+            captionTrack = null;
+        }
+        if (interactive && part != null) {
+            refresh(true);
+        }
+        rescheduleTick();
+    }
+
+    private void rescheduleTick() {
+        if (playing()) {
+            main.removeCallbacks(tick);
+            main.post(tick);
+        }
+    }
+
+    String speakerLabel(DlnaSpeaker device) {
+        return preferences.getString("speaker." + device.id(), device.name());
+    }
+
+    void renameSpeaker(DlnaSpeaker device, String name) {
+        SharedPreferences.Editor editor = preferences.edit();
+        String key = "speaker." + device.id();
+        if (device.name().equals(name)) {
+            editor.remove(key);
+        } else {
+            editor.putString(key, name);
+        }
+        editor.apply();
+        if (speaker != null && speaker.device().id().equals(device.id())) {
+            refresh(true);
+        }
+    }
+
+    void speakerVolume(DlnaSpeaker device, int value, IntConsumer result) {
+        if (speakerDevice() != device || !device.hasVolume()) {
+            return;
+        }
+        speakerWorker.execute(() -> {
+            int applied = value;
+            try {
+                if (value < 0) {
+                    applied = device.volume();
+                } else {
+                    device.setVolume(value);
+                }
+            } catch (IOException | RuntimeException error) {
+                applied = -1;
+            }
+            int response = applied;
+            main.post(() -> {
+                if (speakerDevice() == device) {
+                    result.accept(response);
+                }
+            });
+        });
+    }
+
+    void useSpeaker(DlnaSpeaker device) {
+        if (part == null || speaker != null) {
+            return;
+        }
+        int position = segment().start() + Math.min(position(), Math.max(0, duration() - 1));
+        saveProgress();
+        releasePlayer();
+        dropFocus();
+        resumeOnFocus = false;
+        lastObservation = SEEK_NONE;
+        error = "";
+        wantsPlay = true;
+        speaker = new SpeakerPlayback(device);
+        pendingSeek = position;
+        session.setActive(true);
+        startForeground(NOTIFICATION, notification());
+        loadSpeaker(position);
+        refresh(true);
+    }
+
+    void usePhone() {
+        returnToPhone(wantsPlay, "");
+    }
+
+    private void returnToPhone(boolean resume, String message) {
+        if (speaker == null) {
+            return;
+        }
+        int position = Math.min(absolutePosition(), Math.max(segment().start(), segment().end() - 1));
+        saveProgress();
+        detachSpeaker();
+        releasePlayer();
+        pendingSeek = position;
+        wantsPlay = false;
+        error = message;
+        try {
+            prepareLocal();
+            MediaPlayer returning = player;
+            if (resume) {
+                speakerWorker.execute(() -> main.post(() -> {
+                    if (player == returning) {
+                        resume();
+                    }
+                }));
+            } else {
+                stopForeground(STOP_FOREGROUND_DETACH);
+            }
+            refresh(true);
+        } catch (IOException | RuntimeException ignored) {
+            fail("无法恢复手机播放。");
+        }
+    }
+
+    private void loadSpeaker(int position) {
+        if (speakerLoad != null) {
+            speakerLoad.cancel(true);
+        }
+        speakerStatus = null;
+        speakerStarting = 0;
+        speakerErrors = 0;
+        setSpeakerAwake(true);
+        File source = library.audio(part);
+        File cache = getCacheDir();
+        AudioLibrary.Segment clip = segment();
+        boolean wholeFile = clip.start() == 0 && clip.end() >= part.duration();
+        String label = notificationTitle();
+        speakerLoad = speakerCommand(route -> new SpeakerPlayback.Status("TRANSITIONING",
+                route.load(source, cache, wholeFile, clip, position, label), -1),
+                "投送失败。请确认音箱已开启 DLNA 并支持这段音频。", false);
+    }
+
+    private interface SpeakerCommand {
+        SpeakerPlayback.Status run(SpeakerPlayback route) throws IOException;
+    }
+
+    private final Runnable pollSpeaker = () -> speakerCommand(SpeakerPlayback::status, null, false);
+
+    private Future<?> speakerCommand(SpeakerCommand command, String failure, boolean keepPlayingOnFailure) {
+        SpeakerPlayback route = speaker;
+        long revision = ++speakerRevision;
+        main.removeCallbacks(pollSpeaker);
+        speakerChanging = failure != null;
+        return speakerWorker.submit(() -> {
+            try {
+                SpeakerPlayback.Status result = command.run(route);
+                main.post(() -> {
+                    if (speakerRevision == revision) {
+                        speakerChanging = false;
+                        speakerErrors = 0;
+                        updateSpeaker(result);
+                    }
+                });
+            } catch (IOException | RuntimeException ignored) {
+                main.post(() -> {
+                    if (speakerRevision != revision) {
+                        return;
+                    }
+                    speakerChanging = false;
+                    if (keepPlayingOnFailure) {
+                        pendingSeek = SEEK_NONE;
+                        error = failure;
+                        refresh(true);
+                    } else if (failure != null || ++speakerErrors >= 3) {
+                        returnToPhone(false, failure == null ? "与音箱的连接已中断。" : failure);
+                        return;
+                    }
+                    scheduleSpeakerPoll();
+                });
+            }
+        });
+    }
+
+    private void updateSpeaker(SpeakerPlayback.Status result) {
+        main.removeCallbacks(pollSpeaker);
+        String state = result.state();
+        if ("REPLACED".equals(state)) {
+            returnToPhone(false, "音箱已切换到其他内容。");
+            return;
+        }
+        boolean repeated = "REPEATED".equals(state);
+        if (repeated) {
+            state = "PLAYING";
+        }
+        long now = SystemClock.elapsedRealtime();
+        int previous = speakerPosition();
+        boolean wasPlaying = playing();
+        if ("TRANSITIONING".equals(state) && wantsPlay && speakerStarting == 0) {
+            speakerStarting = now;
+        }
+        if (speakerStarting != 0 && now - speakerStarting > 12_000 && !"PLAYING".equals(state)) {
+            returnToPhone(false, "音箱未能开始播放。");
+            return;
+        }
+        if (speakerStarting != 0 && ("STOPPED".equals(state) || "NO_MEDIA_PRESENT".equals(state))) {
+            scheduleSpeakerPoll();
+            return;
+        }
+        int end = segment().end();
+        int reportedEnd = result.duration() > 0 ? result.duration()
+                : speakerStatus == null ? -1 : speakerStatus.duration();
+        if (reportedEnd > segment().start()) {
+            end = Math.min(end, reportedEnd);
+        }
+        boolean stopped = "STOPPED".equals(state) || "NO_MEDIA_PRESENT".equals(state);
+        boolean finished = wantsPlay && (repeated || (stopped && wasPlaying
+                && Math.max(previous, result.position()) >= end - SPEAKER_END_MARGIN_MS));
+        int position = finished ? end : result.position();
+        if (position < 0 || (stopped && position < previous && pendingSeek < 0)) {
+            position = previous;
+        }
+        if ("PLAYING".equals(state) && wasPlaying && pendingSeek < 0) {
+            // Some renderers report whole seconds even while the phone interpolates between samples.
+            position = Math.max(position, previous);
+        }
+        String transport = stopped ? "STOPPED" : state;
+        boolean changed = speakerStatus == null || !transport.equals(speakerStatus.state())
+                || reportedEnd != speakerStatus.duration();
+        speakerStatus = new SpeakerPlayback.Status(transport, position, reportedEnd);
+        speakerSample = now;
+        boolean placed = pendingSeek >= 0;
+        if (placed) {
+            lastObservation = position;
+        }
+        pendingSeek = SEEK_NONE;
+        prepared = true;
+        if (finished) {
+            advance();
+            if (speaker != null && prepared) {
+                main.removeCallbacks(pollSpeaker);
+                scheduleSpeakerPoll();
+            }
+            return;
+        }
+        if ("PLAYING".equals(state)) {
+            wantsPlay = true;
+            speakerStarting = 0;
+            if (!wasPlaying) {
+                main.removeCallbacks(tick);
+                main.post(tick);
+            }
+        } else if (!"TRANSITIONING".equals(state)) {
+            speakerStarting = 0;
+            wantsPlay = false;
+            main.removeCallbacks(tick);
+        }
+        if (placed || (changed && !wantsPlay)) {
+            saveProgress();
+        }
+        setSpeakerAwake(wantsPlay);
+        if (changed || (playerVisible && screenInteractive)) {
+            refresh(false);
+        }
+        scheduleSpeakerPoll();
+    }
+
+    private void scheduleSpeakerPoll() {
+        speakerPollDelay = SPEAKER_POLL_MS;
+        if ((!playerVisible || !screenInteractive) && prepared && !speakerChanging && speakerStarting == 0
+                && speakerErrors == 0) {
+            if (!wantsPlay) {
+                speakerPollDelay = 5000;
+            } else if (duration() - position() > 12_000) {
+                speakerPollDelay = 4000;
+            }
+        }
+        main.postDelayed(pollSpeaker, speakerPollDelay);
+    }
+
+    private int speakerPosition() {
+        if (speakerStatus == null) {
+            return segment().start();
+        }
+        long elapsed = "PLAYING".equals(speakerStatus.state())
+                ? Math.min(Math.min(speakerPollDelay, 2000), SystemClock.elapsedRealtime() - speakerSample) : 0;
+        int end = segment().start() + duration();
+        return (int) Math.max(segment().start(), Math.min(end, (long) speakerStatus.position() + elapsed));
+    }
+
+    private void detachSpeaker() {
+        if (speaker == null) {
+            return;
+        }
+        ++speakerRevision;
+        main.removeCallbacks(pollSpeaker);
+        if (speakerLoad != null) {
+            speakerLoad.cancel(true);
+            speakerLoad = null;
+        }
+        SpeakerPlayback route = speaker;
+        speaker = null;
+        speakerStatus = null;
+        speakerChanging = false;
+        setSpeakerAwake(false);
+        speakerWorker.execute(route::stop);
+    }
+
+    private void setSpeakerAwake(boolean awake) {
+        if (awake && !screenInteractive) {
+            long now = SystemClock.elapsedRealtime();
+            if (now >= renewSpeakerWakeAt || !speakerWakeLock.isHeld()) {
+                speakerWakeLock.acquire(120_000L);
+                renewSpeakerWakeAt = now + 60_000L;
+            }
+        } else if (speakerWakeLock.isHeld()) {
+            speakerWakeLock.release();
+        }
+    }
+
     void resume() {
+        if (speaker != null) {
+            if (prepared && !wantsPlay && !speakerChanging) {
+                wantsPlay = true;
+                error = "";
+                setSpeakerAwake(true);
+                int at = absolutePosition();
+                boolean stopped = "STOPPED".equals(speakerStatus.state());
+                speakerStarting = SystemClock.elapsedRealtime();
+                speakerCommand(route -> new SpeakerPlayback.Status("TRANSITIONING",
+                        route.play(at, stopped), -1), "无法在音箱上继续播放。", false);
+            }
+            return;
+        }
         if (player == null) {
             return;
         }
@@ -316,9 +701,16 @@ public final class PlaybackService extends Service {
 
     void closeIfPlaying(AudioLibrary.Part item) {
         if (item.equals(part)) {
-            pause(true);
+            if (speaker != null) {
+                saveProgress();
+                detachSpeaker();
+                wantsPlay = false;
+            } else {
+                pause(true);
+            }
             releasePlayer();
             part = null;
+            AudioLibrary.catalogChanged();
             title = null;
             cover = null;
             analysis = null;
@@ -343,6 +735,22 @@ public final class PlaybackService extends Service {
     }
 
     private void pause(boolean abandonFocus) {
+        if (speaker != null) {
+            if (prepared && wantsPlay && !speakerChanging) {
+                wantsPlay = false;
+                speakerStarting = 0;
+                int at = absolutePosition();
+                if (!"STOPPED".equals(speakerStatus.state())) {
+                    speakerCommand(route -> new SpeakerPlayback.Status(route.pause(), at, -1),
+                            "无法暂停音箱播放。", false);
+                } else {
+                    setSpeakerAwake(false);
+                    main.removeCallbacks(tick);
+                }
+                saveProgress();
+            }
+            return;
+        }
         wantsPlay = false;
         if (playing()) {
             player.pause();
@@ -382,13 +790,25 @@ public final class PlaybackService extends Service {
     }
 
     void seek(int relativeMillis) {
-        if (!prepared) {
+        if (!prepared || speakerChanging) {
             return;
         }
         int target = segment().start() + Math.max(0, Math.min(duration() - 1, relativeMillis));
         lastObservation = SEEK_NONE;
         pendingSeek = target;
-        player.seekTo(target, MediaPlayer.SEEK_CLOSEST);
+        if (speaker != null) {
+            error = "";
+            if ("STOPPED".equals(speakerStatus.state()) && !wantsPlay) {
+                ++speakerRevision;
+                updateSpeaker(new SpeakerPlayback.Status("STOPPED", target, -1));
+            } else {
+                String state = speakerStatus.state();
+                speakerCommand(route -> route.seek(target, state),
+                        "这台音箱未能跳转播放进度。", true);
+            }
+        } else {
+            player.seekTo(target, MediaPlayer.SEEK_CLOSEST);
+        }
         refresh(false);
     }
 
@@ -431,7 +851,7 @@ public final class PlaybackService extends Service {
             return;
         }
         observeListening();
-        int end = Math.min(segment().end(), player.getDuration());
+        int end = segment().start() + duration();
         boolean finished = end - heardThrough <= LISTENING_GAP_MS;
         history.save(part, segment(), heardThrough, finished);
         if (finished && history.autoCleanup() && history.allFinished(part, segments)) {
@@ -440,7 +860,7 @@ public final class PlaybackService extends Service {
         int previousIndex = index;
         AudioLibrary.Part previousPart = part;
         skip(1);
-        if (part == previousPart && index == previousIndex && player != null) {
+        if (part == previousPart && index == previousIndex && hasOutput()) {
             pause(true);
             if (history.autoCleanup() && history.cleanupPending(previousPart)) {
                 closeIfPlaying(previousPart);
@@ -461,7 +881,7 @@ public final class PlaybackService extends Service {
             history.clearCleanup(part);
             return;
         }
-        if (active != null && part.equals(active.part) && active.player != null) {
+        if (active != null && part.equals(active.part) && active.hasOutput()) {
             return;
         }
         TransferService.Status transfer = TransferService.status(part);
@@ -486,7 +906,7 @@ public final class PlaybackService extends Service {
         if (mix) {
             resumeOnFocus = false;
             dropFocus();
-        } else if (playing()) {
+        } else if (speaker == null && playing()) {
             resume();
         }
     }
@@ -502,7 +922,7 @@ public final class PlaybackService extends Service {
     void setSpeed(float value) {
         speed = value;
         preferences.edit().putFloat("speed", value).apply();
-        if (playing()) {
+        if (speaker == null && playing()) {
             applySpeed();
         }
         refresh(false);
@@ -530,13 +950,22 @@ public final class PlaybackService extends Service {
         }
     }
     int episodeNumber() { return part == null ? 0 : segment().number(); }
-    boolean playing() { return prepared && player != null && player.isPlaying(); }
-    boolean loading() { return player != null && !prepared; }
+    boolean playing() {
+        return prepared && (speaker != null ? "PLAYING".equals(speakerStatus.state())
+                : player != null && player.isPlaying());
+    }
+    boolean loading() {
+        return (hasOutput() && !prepared) || (speaker != null && (speakerChanging || speakerStarting != 0));
+    }
+    private boolean hasOutput() { return player != null || speaker != null; }
     int position() { return part == null ? 0 : Math.max(0, absolutePosition() - segment().start()); }
     int sourcePosition() { return absolutePosition(); }
 
     record CaptionTrack(AudioLibrary.Part part, int start, int end, long version,
                         List<AudioLibrary.Cue> cues, boolean aligning) {}
+
+    private record CaptionKey(AudioLibrary.Part part, AudioLibrary.Segment clip, long version,
+                              long audioModified, long audioSize) {}
 
     CaptionTrack captionTrack() {
         if (part == null) {
@@ -551,6 +980,14 @@ public final class PlaybackService extends Service {
                 captionWork.cancel(true);
                 captionWork = null;
             }
+            long generation = ++captionGeneration;
+            File audio = library.audio(part);
+            CaptionKey key = new CaptionKey(part, clip, analysisVersion, audio.lastModified(), audio.length());
+            CaptionTrack cached = alignedCaptions.get(key);
+            if (cached != null) {
+                captionTrack = cached;
+                return cached;
+            }
             List<AudioLibrary.Cue> captions = new ArrayList<>();
             if (analysis != null) {
                 for (AudioLibrary.Cue cue : analysis.cues()) {
@@ -559,14 +996,12 @@ public final class PlaybackService extends Service {
                     }
                 }
             }
-            long generation = ++captionGeneration;
-            boolean aligning = !captions.isEmpty() && player != null;
+            boolean aligning = !captions.isEmpty() && hasOutput();
             List<AudioLibrary.Cue> initialCues = aligning ? Collections.emptyList() : CaptionText.format(captions);
             CaptionTrack initial = new CaptionTrack(part, clip.start(), clip.end(), analysisVersion,
                     initialCues, aligning);
             captionTrack = initial;
             if (aligning) {
-                File audio = library.audio(part);
                 captionWork = captionWorker.submit(() -> {
                     Consumer<List<AudioLibrary.Cue>> publish = formatted -> main.post(() -> {
                         if (captionGeneration == generation && captionTrack != null) {
@@ -575,7 +1010,15 @@ public final class PlaybackService extends Service {
                         }
                     });
                     try {
-                        publish.accept(AudioFiles.formatCaptions(audio, captions, publish));
+                        List<AudioLibrary.Cue> result = AudioFiles.formatCaptions(audio, captions, publish);
+                        CaptionTrack complete = new CaptionTrack(initial.part(), initial.start(), initial.end(),
+                                initial.version(), result, false);
+                        main.post(() -> {
+                            if (captionGeneration == generation && captionTrack != null) {
+                                alignedCaptions.put(key, complete);
+                                captionTrack = complete;
+                            }
+                        });
                     } catch (IOException ignored) {
                         // A cancelled scan belongs to an episode that is no longer being opened.
                     }
@@ -589,7 +1032,12 @@ public final class PlaybackService extends Service {
         if (part == null) {
             return 0;
         }
-        int end = prepared ? Math.min(segment().end(), player.getDuration()) : segment().end();
+        int end = segment().end();
+        if (prepared && player != null) {
+            end = Math.min(end, player.getDuration());
+        } else if (speakerStatus != null && speakerStatus.duration() > segment().start()) {
+            end = Math.min(end, speakerStatus.duration());
+        }
         return Math.max(0, end - segment().start());
     }
 
@@ -599,19 +1047,27 @@ public final class PlaybackService extends Service {
                 return;
             }
             observeListening();
-            if (pendingSeek < 0 && absolutePosition() >= segment().end()) {
+            if (pendingSeek < 0 && !speakerChanging && absolutePosition() >= segment().end()) {
                 advance();
                 return;
             }
-            if (++ticks % 30 == 0) {
-                captionTrack();
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastProgressSave >= 15_000) {
                 saveProgress();
-                refresh(false);
-            } else if (ticks % 7 == 0 && metadata != null
-                    && !notificationCaption().equals(metadata.getString(MediaMetadata.METADATA_KEY_ARTIST))) {
-                refresh(false);
             }
-            main.postDelayed(this, 100);
+            if (screenInteractive && now - lastCaptionRefresh >= 700) {
+                lastCaptionRefresh = now;
+                captionTrack();
+                if (metadata != null
+                        && !notificationCaption().equals(metadata.getString(MediaMetadata.METADATA_KEY_ARTIST))) {
+                    refresh(false);
+                }
+            }
+            int remaining = segment().end() - absolutePosition();
+            float rate = speaker == null ? Math.max(.5f, speed) : 1f;
+            int maxDelay = screenInteractive ? (playerVisible ? 100 : 650) : 1000;
+            int delay = Math.max(100, Math.min(maxDelay, (int) (remaining / rate)));
+            main.postDelayed(this, delay);
         }
     };
 
@@ -619,7 +1075,7 @@ public final class PlaybackService extends Service {
         if (preview || !prepared || pendingSeek >= 0) {
             return;
         }
-        int position = Math.min(segment().end(), player.getCurrentPosition());
+        int position = Math.min(segment().end(), absolutePosition());
         if (lastObservation >= 0 && lastObservation <= heardThrough + LISTENING_GAP_MS
                 && position >= lastObservation) {
             heardThrough = Math.max(heardThrough, position);
@@ -628,6 +1084,10 @@ public final class PlaybackService extends Service {
     }
 
     private void reloadCaptions() {
+        long catalogVersion = AudioLibrary.catalogVersion();
+        if (captionCatalogVersion == catalogVersion) {
+            return;
+        }
         long version = library.analysisVersion(part);
         if (version != analysisVersion) {
             try {
@@ -635,17 +1095,21 @@ public final class PlaybackService extends Service {
                 analysisVersion = version;
             } catch (IOException | JSONException ignored) {
                 // Playback continues with the last readable subtitles.
+                return;
             }
         }
+        captionCatalogVersion = catalogVersion;
     }
 
     private AudioLibrary.Segment segment() { return segments.get(index); }
     private int absolutePosition() {
-        return pendingSeek >= 0 ? pendingSeek : prepared ? player.getCurrentPosition() : 0;
+        return pendingSeek >= 0 ? pendingSeek : speaker != null ? speakerPosition()
+                : prepared ? player.getCurrentPosition() : 0;
     }
 
     private void saveProgress() {
         if (part != null && prepared && !preview) {
+            lastProgressSave = SystemClock.elapsedRealtime();
             preferences.edit().putString("last_bvid", part.bvid()).putLong("last_cid", part.cid())
                     .putInt(positionKey(part.bvid(), part.cid()), absolutePosition()).apply();
             history.save(part, segment(), heardThrough, false);
@@ -687,7 +1151,7 @@ public final class PlaybackService extends Service {
     }
 
     private String notificationCaption() {
-        if (!prepared || preview || captionTrack == null || captionTrack.cues().isEmpty()) {
+        if (!screenInteractive || !prepared || preview || captionTrack == null || captionTrack.cues().isEmpty()) {
             return "";
         }
         int time = absolutePosition();
@@ -697,7 +1161,7 @@ public final class PlaybackService extends Service {
     }
 
     private void refresh(boolean notify) {
-        if (prepared && !preview && captionTrack == null) {
+        if (screenInteractive && prepared && !preview && captionTrack == null) {
             captionTrack();
         }
         String label = notificationTitle();
@@ -723,8 +1187,8 @@ public final class PlaybackService extends Service {
                         | PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_STOP)
                 .setState(loading() ? PlaybackState.STATE_BUFFERING
                                 : playing() ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
-                        position(), playing() ? speed : 0).build());
-        if (notify || (prepared && (captionChanged || titleChanged))) {
+                        position(), playing() ? (speaker == null ? speed : 1f) : 0).build());
+        if (screenInteractive && (notify || (prepared && (captionChanged || titleChanged)))) {
             notifications.notify(NOTIFICATION, notification());
         }
     }
@@ -732,7 +1196,8 @@ public final class PlaybackService extends Service {
     private Notification notification() {
         return new Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_media_play)
                 .setContentTitle(notificationTitle())
-                .setContentText(notificationCaption()).setLargeIcon(cover).setContentIntent(openApp())
+                .setContentText(notificationCaption()).setSubText(speakerName())
+                .setLargeIcon(cover).setContentIntent(openApp())
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOnlyAlertOnce(true)
                 .addAction(new Notification.Action.Builder(
@@ -762,6 +1227,7 @@ public final class PlaybackService extends Service {
         error = message;
         wantsPlay = false;
         dropFocus();
+        detachSpeaker();
         releasePlayer();
         stopForeground(STOP_FOREGROUND_REMOVE);
         refresh(false);
@@ -789,9 +1255,11 @@ public final class PlaybackService extends Service {
         AudioLibrary.Part previous = part;
         saveProgress();
         dropFocus();
+        detachSpeaker();
         releasePlayer();
         captionWorker.shutdownNow();
-        unregisterReceiver(noisy);
+        speakerWorker.shutdown();
+        unregisterReceiver(playbackEvents);
         session.release();
         if (active == this) {
             active = null;

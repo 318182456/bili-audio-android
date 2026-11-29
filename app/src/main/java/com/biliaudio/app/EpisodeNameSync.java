@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 public final class EpisodeNameSync extends JobService {
     private static final int JOB_ID = 617;
     private static final long DAY = TimeUnit.DAYS.toMillis(1);
+    private static final long REFRESH_INTERVAL = 7 * DAY;
     private static final long RETRY = TimeUnit.MINUTES.toMillis(30);
     private Thread worker;
 
@@ -28,14 +29,19 @@ public final class EpisodeNameSync extends JobService {
                             long nextRun, String message) {
         JSONObject encode() throws JSONException {
             return new JSONObject().put("source", source).put("generation", generation).put("page", page)
-                    .put("first", first).put("previous", previous).put("next", nextRun).put("message", message);
+                    .put("first", first).put("previous", previous).put("next", nextRun).put("message", message)
+                    .put("weekly", true);
         }
 
         static Progress decode(String raw) throws JSONException {
             JSONObject value = new JSONObject(raw);
+            long due = value.optLong("next");
+            String message = value.optString("message");
+            if (due > 0 && !value.optBoolean("weekly") && message.startsWith("已同步全部 ")) {
+                due += REFRESH_INTERVAL - DAY;
+            }
             return new Progress(value.getString("source"), value.getString("generation"), value.getInt("page"),
-                    value.optString("first"), value.optString("previous"), value.optLong("next"),
-                    value.optString("message"));
+                    value.optString("first"), value.optString("previous"), due, message);
         }
     }
 
@@ -72,7 +78,8 @@ public final class EpisodeNameSync extends JobService {
         boolean changed = false;
         for (String bvid : preferences(context).getAll().keySet()) {
             Progress task = progress(context, bvid);
-            if (task != null && provider.allows(android.net.Uri.parse(task.source()))) {
+            if (task != null && !task.message().startsWith("已同步全部 ")
+                    && provider.allows(android.net.Uri.parse(task.source()))) {
                 try {
                     save(context, bvid, new Progress(task.source(), UUID.randomUUID().toString(), task.page(),
                             task.first(), task.previous(), 0, "等待同步第 " + task.page() + " 页"));
@@ -225,7 +232,7 @@ public final class EpisodeNameSync extends JobService {
             String message = (done ? "已同步全部 " : "已同步 ") + task.page() + " 页 · " + merged.names().size() + " 个集名";
             Progress next = new Progress(task.source(), task.generation(), done ? 1 : task.page() + 1,
                     done ? "" : task.page() == 1 ? page.marker() : task.first(), done ? "" : page.marker(),
-                    done ? System.currentTimeMillis() + DAY : 0, message);
+                    done ? System.currentTimeMillis() + REFRESH_INTERVAL : 0, message);
             save(this, bvid, next);
             return next;
         }

@@ -1,6 +1,7 @@
 package com.biliaudio.app;
 
 import android.content.Context;
+import android.util.AtomicFile;
 
 import com.k2fsa.sherpa.onnx.OfflineRecognizer;
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig;
@@ -12,10 +13,15 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -33,37 +39,61 @@ final class LocalTranscription {
     private static final String TOKENS_HASH =
             "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc";
     private static final Object MODELS = new Object();
+    private static long modelRevision;
 
     static boolean hasModel(Context context) {
         return new File(context.getFilesDir(), "asr/model.int8.onnx").isFile()
                 && new File(context.getFilesDir(), "asr/tokens.txt").isFile();
     }
 
-    static List<AudioLibrary.Cue> transcribe(Context context, File audio, int duration,
+    static final class Session implements AutoCloseable {
+        private OfflineRecognizer recognizer;
+        private long revision;
+
+        private OfflineRecognizer get(File model, File tokens) {
+            if (recognizer != null && revision == modelRevision) {
+                return recognizer;
+            }
+            close();
+            OfflineRecognizerConfig config = new OfflineRecognizerConfig();
+            OfflineSenseVoiceModelConfig senseVoice = config.getModelConfig().getSenseVoice();
+            senseVoice.setModel(model.getPath());
+            senseVoice.setLanguage("zh");
+            senseVoice.setUseInverseTextNormalization(true);
+            config.getModelConfig().setTokens(tokens.getPath());
+            config.getModelConfig().setNumThreads(2);
+            recognizer = new OfflineRecognizer(null, config);
+            revision = modelRevision;
+            return recognizer;
+        }
+
+        @Override public void close() {
+            if (recognizer != null) {
+                recognizer.release();
+                recognizer = null;
+            }
+        }
+    }
+
+    static List<AudioLibrary.Cue> transcribe(Context context, Session session, File audio, int duration,
                                            IntConsumer modelProgress, Runnable modelReady,
                                            IntConsumer progress)
             throws IOException, JSONException {
         File directory = modelDirectory(context);
-        File model;
-        File tokens;
+        OfflineRecognizer recognizer;
         synchronized (MODELS) {
-            model = ensureModelFile(directory, "model.int8.onnx", MODEL_HASH, modelProgress);
-            tokens = ensureModelFile(directory, "tokens.txt", TOKENS_HASH, ignored -> {});
+            File model = ensureModelFile(directory, "model.int8.onnx", MODEL_HASH, modelProgress);
+            File tokens = ensureModelFile(directory, "tokens.txt", TOKENS_HASH, ignored -> {});
+            modelReady.run();
+            recognizer = session.get(model, tokens);
         }
-        modelReady.run();
-        OfflineRecognizerConfig config = new OfflineRecognizerConfig();
-        OfflineSenseVoiceModelConfig senseVoice = config.getModelConfig().getSenseVoice();
-        senseVoice.setModel(model.getPath());
-        senseVoice.setLanguage("zh");
-        senseVoice.setUseInverseTextNormalization(true);
-        config.getModelConfig().setTokens(tokens.getPath());
-        config.getModelConfig().setNumThreads(2);
 
         File checkpoint = new File(audio.getPath() + ".asr");
         Transcript transcript = new Transcript(checkpoint);
-        OfflineRecognizer recognizer = new OfflineRecognizer(null, config);
         try {
-            AudioFiles.decode(audio, (samples, start, length) -> {
+            int nextWindow = transcript.lastWindow < 0 ? 0
+                    : (int) Math.min(Integer.MAX_VALUE, (long) transcript.lastWindow + AudioFiles.ASR_WINDOW_STEP_MS);
+            AudioFiles.decodeFromWindow(audio, nextWindow, (samples, start, length) -> {
                 if (start <= transcript.lastWindow) {
                     return;
                 }
@@ -76,7 +106,7 @@ final class LocalTranscription {
                     stream.release();
                 }
                 transcript.lastWindow = start;
-                if (transcript.lastWindow % 51000 == 0) {
+                if (transcript.lastWindow % (3 * AudioFiles.ASR_WINDOW_STEP_MS) == 0) {
                     transcript.save();
                 }
                 progress.accept((int) Math.min(99, (long) (start + length) * 100 / duration));
@@ -86,13 +116,11 @@ final class LocalTranscription {
         } catch (IOException error) {
             transcript.save();
             throw error;
-        } finally {
-            recognizer.release();
         }
     }
 
     static void clearCheckpoint(File audio) {
-        new android.util.AtomicFile(new File(audio.getPath() + ".asr")).delete();
+        new AtomicFile(new File(audio.getPath() + ".asr")).delete();
     }
 
     private static File modelDirectory(Context context) throws IOException {
@@ -129,6 +157,7 @@ final class LocalTranscription {
                 if (!hasModel || !hasTokens) {
                     throw new IOException("ZIP 中需要包含 model.int8.onnx 和 tokens.txt。");
                 }
+                modelRevision++;
                 if (!model.renameTo(new File(directory, "model.int8.onnx"))
                         || !tokens.renameTo(new File(directory, "tokens.txt"))) {
                     throw new IOException("转写模型保存失败。");
@@ -208,21 +237,49 @@ final class LocalTranscription {
     }
 
     private static final class Transcript {
+        private static final String HEADER = "ASR2";
         final List<AudioLibrary.Cue> cues = new ArrayList<>();
         final File checkpoint;
         int lastWindow = -1;
+        private int savedWindow = -1;
+        private int savedCues;
+        private long savedLength;
 
         Transcript(File checkpoint) throws IOException, JSONException {
             this.checkpoint = checkpoint;
-            if (checkpoint.isFile()) {
-                JSONObject stored = AudioLibrary.read(checkpoint);
-                lastWindow = stored.getInt("window");
-                JSONArray entries = stored.getJSONArray("cues");
-                for (int index = 0; index < entries.length(); index++) {
-                    JSONArray entry = entries.getJSONArray(index);
-                    cues.add(new AudioLibrary.Cue(entry.getInt(0), entry.getInt(1),
-                            entry.getString(2)));
+            if (!checkpoint.isFile() && !new File(checkpoint.getPath() + ".bak").isFile()) {
+                return;
+            }
+            try (BufferedInputStream input = new BufferedInputStream(new AtomicFile(checkpoint).openRead())) {
+                byte[] header = new byte[HEADER.length() + 1];
+                if (input.read(header) != header.length
+                        || !(HEADER + "\n").equals(new String(header, StandardCharsets.US_ASCII))) {
+                    load(AudioLibrary.read(checkpoint));
+                } else {
+                    savedLength = header.length;
+                    ByteArrayOutputStream record = new ByteArrayOutputStream();
+                    int next;
+                    while ((next = input.read()) != -1) {
+                        if (next == '\n') {
+                            load(new JSONObject(new String(record.toByteArray(), StandardCharsets.UTF_8)));
+                            savedLength += record.size() + 1L;
+                            record.reset();
+                        } else {
+                            record.write(next);
+                        }
+                    }
                 }
+            }
+            savedWindow = lastWindow;
+            savedCues = cues.size();
+        }
+
+        private void load(JSONObject stored) throws JSONException {
+            lastWindow = stored.getInt("window");
+            JSONArray entries = stored.getJSONArray("cues");
+            for (int index = 0; index < entries.length(); index++) {
+                JSONArray entry = entries.getJSONArray(index);
+                cues.add(new AudioLibrary.Cue(entry.getInt(0), entry.getInt(1), entry.getString(2)));
             }
         }
 
@@ -273,13 +330,41 @@ final class LocalTranscription {
         }
 
         void save() throws IOException {
-            JSONArray entries = new JSONArray();
-            for (AudioLibrary.Cue cue : cues) {
-                entries.put(new JSONArray().put(cue.start()).put(cue.end()).put(cue.text()));
+            if (lastWindow == savedWindow && cues.size() == savedCues) {
+                return;
             }
+            boolean initialize = savedLength == 0;
             try {
-                AudioLibrary.write(checkpoint, new JSONObject().put("window", lastWindow)
-                        .put("cues", entries));
+                JSONArray entries = new JSONArray();
+                for (int index = initialize ? 0 : savedCues; index < cues.size(); index++) {
+                    AudioLibrary.Cue cue = cues.get(index);
+                    entries.put(new JSONArray().put(cue.start()).put(cue.end()).put(cue.text()));
+                }
+                String record = new JSONObject().put("window", lastWindow).put("cues", entries) + "\n";
+                byte[] bytes = (initialize ? HEADER + "\n" + record : record).getBytes(StandardCharsets.UTF_8);
+                if (initialize) {
+                    AtomicFile file = new AtomicFile(checkpoint);
+                    FileOutputStream output = file.startWrite();
+                    try {
+                        output.write(bytes);
+                        output.getFD().sync();
+                        file.finishWrite(output);
+                    } catch (IOException error) {
+                        file.failWrite(output);
+                        throw error;
+                    }
+                } else {
+                    try (RandomAccessFile output = new RandomAccessFile(checkpoint, "rw")) {
+                        // The last newline commits a record. A killed writer may leave an incomplete tail.
+                        output.setLength(savedLength);
+                        output.seek(savedLength);
+                        output.write(bytes);
+                        output.getFD().sync();
+                    }
+                }
+                savedLength += bytes.length;
+                savedWindow = lastWindow;
+                savedCues = cues.size();
             } catch (JSONException error) {
                 throw new IOException("字幕进度保存失败。", error);
             }

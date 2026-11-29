@@ -22,11 +22,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class AudioLibrary {
+    private static final AtomicLong catalogVersion = new AtomicLong();
+    private static final CopyOnWriteArrayList<Runnable> catalogListeners = new CopyOnWriteArrayList<>();
     static final Pattern BVID = Pattern.compile("BV[0-9A-Za-z]{10}");
     private static final Pattern RANGE = Pattern.compile(
             "(?:^|_|第|\\s)([0-9]{1,6})\\s*(?:集?\\s*[_–—~～-]|至|到)\\s*"
@@ -96,6 +100,23 @@ final class AudioLibrary {
     private final Map<String, SavedNames> episodeNames = new HashMap<>();
     private record SavedNames(long version, EpisodeNames.Catalog catalog) {}
 
+    static long catalogVersion() { return catalogVersion.get(); }
+
+    static void catalogChanged() {
+        catalogVersion.incrementAndGet();
+        notifyCatalogListeners();
+    }
+
+    static void notifyCatalogListeners() {
+        for (Runnable listener : catalogListeners) {
+            listener.run();
+        }
+    }
+
+    static void addCatalogListener(Runnable listener) { catalogListeners.add(listener); }
+
+    static void removeCatalogListener(Runnable listener) { catalogListeners.remove(listener); }
+
     AudioLibrary(Context context) {
         directory = new File(context.getFilesDir(), "library");
         bookNames = context.getSharedPreferences("book_names", Context.MODE_PRIVATE);
@@ -112,7 +133,11 @@ final class AudioLibrary {
         } else {
             edit.putString(title.bvid(), name);
         }
-        return edit.commit();
+        boolean saved = edit.commit();
+        if (saved) {
+            catalogChanged();
+        }
+        return saved;
     }
 
     synchronized EpisodeNames.Catalog episodeNames(String bvid) {
@@ -155,11 +180,13 @@ final class AudioLibrary {
                     new JSONObject().put("source", catalog.source()).put("names", names));
         }
         episodeNames.remove(bvid);
+        catalogChanged();
     }
 
     Title saveTitle(JSONObject data) throws IOException, JSONException {
         Title title = Title.fromJson(data);
         write(new File(titleDir(title.bvid()), "source.json"), data);
+        catalogChanged();
         return title;
     }
 
@@ -180,6 +207,7 @@ final class AudioLibrary {
             }
         }
         bookNames.edit().remove(bvid).apply();
+        catalogChanged();
     }
 
     void purgeRemovedBooks() {
@@ -285,6 +313,7 @@ final class AudioLibrary {
                     failed = true;
                 }
             }
+            catalogChanged();
             if (failed) {
                 throw new IOException("部分本地文件无法删除，请重试。");
             }
@@ -319,6 +348,7 @@ final class AudioLibrary {
         write(analysisFile(part), new JSONObject().put("source", analysis.source())
                 .put("cues", cues).put("starts", new JSONArray(analysis.starts()))
                 .put("confirmed", analysis.confirmed()));
+        catalogChanged();
     }
 
     long analysisVersion(Part part) {

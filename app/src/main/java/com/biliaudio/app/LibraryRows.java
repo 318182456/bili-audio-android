@@ -28,6 +28,7 @@ final class LibraryRows extends ListView {
     private List<BookSections.Section> books = Collections.emptyList();
     private BookSections.Section book;
     private boolean selecting;
+    private boolean files;
     private BookSections.Entry currentEpisode;
     private Set<AudioLibrary.Part> selected = Collections.emptySet();
 
@@ -62,18 +63,19 @@ final class LibraryRows extends ListView {
 
     void showFiles(BookSections.Section value, boolean selecting, Set<AudioLibrary.Part> selected,
                    boolean resetScroll) {
-        showEntries(value, selecting, selected, null, resetScroll);
+        showEntries(value, selecting, selected, null, true, resetScroll);
     }
 
     void showEpisodes(BookSections.Section value, BookSections.Entry currentEpisode, boolean resetScroll) {
-        showEntries(value, false, Collections.emptySet(), currentEpisode, resetScroll);
+        showEntries(value, false, Collections.emptySet(), currentEpisode, false, resetScroll);
     }
 
     private void showEntries(BookSections.Section value, boolean selecting, Set<AudioLibrary.Part> selected,
-                             BookSections.Entry currentEpisode, boolean resetScroll) {
-        if (!Objects.equals(book, value) || this.selecting != selecting || !this.selected.equals(selected)
+                             BookSections.Entry currentEpisode, boolean files, boolean resetScroll) {
+        if (!Objects.equals(book, value) || this.files != files || this.selecting != selecting || !this.selected.equals(selected)
                 || !Objects.equals(this.currentEpisode, currentEpisode)) {
             book = value;
+            this.files = files;
             this.selecting = selecting;
             this.currentEpisode = currentEpisode;
             this.selected = new HashSet<>(selected);
@@ -81,6 +83,17 @@ final class LibraryRows extends ListView {
         }
         if (resetScroll) {
             setSelection(0);
+        }
+    }
+
+    void refreshFileStatuses() {
+        if (book == null || !files) {
+            return;
+        }
+        for (int i = 0; i < getChildCount(); i++) {
+            if (getChildAt(i) instanceof FileRow row) {
+                row.updateStatus();
+            }
         }
     }
 
@@ -191,20 +204,37 @@ final class LibraryRows extends ListView {
             addView(size, new LayoutParams(-2, -2));
         }
 
+        private BookSections.Entry entry;
+        private String originalStatus;
+        private boolean current;
+
         void bind(BookSections.Entry entry) {
+            this.entry = entry;
             boolean checked = selecting && selected.contains(entry.part());
             check.setVisibility(selecting ? VISIBLE : GONE);
             check.setChecked(checked);
             int boundary = entry.detail().lastIndexOf(" · ");
             title.setText(entry.name());
-            boolean current = entry.equals(currentEpisode);
+            current = entry.equals(currentEpisode);
             setBackgroundColor(current ? palette.selected() : android.graphics.Color.TRANSPARENT);
             title.setTextColor(checked || current ? palette.accent() : palette.paper());
-            String state = boundary < 0 ? entry.detail() : entry.detail().substring(0, boundary);
-            status.setText(current ? "当前 · " + state : state);
+            originalStatus = boundary < 0 ? entry.detail() : entry.detail().substring(0, boundary);
+            updateStatus();
             size.setText(boundary < 0 ? "" : entry.detail().substring(boundary + 3));
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 setStateDescription(selecting ? checked ? "已选" : "未选" : null);
+            }
+        }
+
+        void updateStatus() {
+            if (entry == null) {
+                return;
+            }
+            TransferService.Status job = files ? TransferService.status(entry.part()) : null;
+            String state = job != null && job.running() ? job.text() : originalStatus;
+            String label = current ? "当前 · " + state : state;
+            if (!TextUtils.equals(status.getText(), label)) {
+                status.setText(label);
             }
         }
     }

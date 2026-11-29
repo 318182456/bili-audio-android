@@ -50,11 +50,15 @@ public final class TransferService extends Service {
     private static final int MAX_DOWNLOADS = 3;
     private static final ConcurrentHashMap<String, Status> statuses = new ConcurrentHashMap<>();
     private static final Set<String> deletions = ConcurrentHashMap.newKeySet();
-    private static long mediaDeletionVersion;
 
     record Status(String text, boolean running, int percent) {
         Status(String text, boolean running) {
             this(text, running, 0);
+        }
+
+        private String progressStage() {
+            String suffix = " · " + percent + "%";
+            return text.endsWith(suffix) ? text.substring(0, text.length() - suffix.length()) : "";
         }
 
         boolean unfinished() {
@@ -78,6 +82,7 @@ public final class TransferService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final BilibiliClient client = new BilibiliClient();
     private AudioLibrary library;
+    private final LocalTranscription.Session transcription = new LocalTranscription.Session();
     private NotificationManager notifications;
     private Job localJob;
     private Job deletionJob;
@@ -100,8 +105,19 @@ public final class TransferService extends Service {
         return deletions.contains(key(part.bvid(), part.cid()));
     }
 
-    static long mediaDeletionVersion() {
-        return mediaDeletionVersion;
+    private static boolean setStatus(String key, Status status) {
+        Status previous = statuses.put(key, status);
+        if (status.equals(previous)) {
+            return false;
+        }
+        String stage = status.progressStage();
+        if (previous != null && previous.running() && status.running() && !stage.isEmpty()
+                && stage.equals(previous.progressStage())) {
+            AudioLibrary.notifyCatalogListeners();
+        } else {
+            AudioLibrary.catalogChanged();
+        }
+        return true;
     }
 
     static boolean compressionPending(Context context, AudioLibrary.Part part) {
@@ -120,8 +136,11 @@ public final class TransferService extends Service {
     }
 
     static void clearInactiveStatus(AudioLibrary.Part part) {
-        statuses.computeIfPresent(part.bvid() + "/" + part.cid(),
-                (key, value) -> value.running() ? value : null);
+        String key = key(part.bvid(), part.cid());
+        Status value = statuses.get(key);
+        if (value != null && !value.running() && statuses.remove(key, value)) {
+            AudioLibrary.catalogChanged();
+        }
     }
 
     static boolean hasRunningBookTasks(String bvid) {
@@ -131,7 +150,9 @@ public final class TransferService extends Service {
     }
 
     static void clearBookStatuses(String bvid) {
-        statuses.keySet().removeIf(key -> key.startsWith(bvid + "/"));
+        if (statuses.keySet().removeIf(key -> key.startsWith(bvid + "/"))) {
+            AudioLibrary.catalogChanged();
+        }
     }
 
     @Override
@@ -189,7 +210,7 @@ public final class TransferService extends Service {
                     deletions.add(job.key());
                     PlaybackService.closeForDeletion(bvid, cid);
                     pendingDeletions.add(job);
-                    statuses.put(job.key(), new Status("等待删除", true));
+                    setStatus(job.key(), new Status("等待删除", true));
                     continue;
                 }
                 (audio ? downloads : localTasks).add(job);
@@ -197,7 +218,7 @@ public final class TransferService extends Service {
                     setCompressionPending(job.key(), true);
                 }
                 String queued = audio ? "等待下载" : "等待处理";
-                statuses.put(job.key(), new Status(queued, true));
+                setStatus(job.key(), new Status(queued, true));
             }
         }
         schedule();
@@ -210,22 +231,25 @@ public final class TransferService extends Service {
             deletionJob = job;
             Thread worker = new Thread(() -> run(job, false), "bilibili-media-delete");
             inFlight.put(job, worker);
-            statuses.put(job.key(), new Status("正在删除本地文件", true));
+            setStatus(job.key(), new Status("正在删除本地文件", true));
             worker.start();
         }
         while (activeDownloads() < MAX_DOWNLOADS && !downloads.isEmpty()) {
             Job job = downloads.removeFirst();
             Thread worker = new Thread(() -> run(job, true), "bilibili-audio-download");
             inFlight.put(job, worker);
-            statuses.put(job.key(), new Status("准备下载", true));
+            setStatus(job.key(), new Status("准备下载", true));
             worker.start();
         }
         if (localJob == null && !localTasks.isEmpty()) {
             Job job = localTasks.removeFirst();
             localJob = job;
             localWorker = new Thread(() -> run(job, false), "bilibili-media-task");
-            statuses.put(job.key(), new Status("准备处理", true));
+            setStatus(job.key(), new Status("准备处理", true));
             localWorker.start();
+        }
+        if (localJob == null) {
+            transcription.close();
         }
         refreshForeground();
     }
@@ -317,23 +341,25 @@ public final class TransferService extends Service {
             if (removed) {
                 statuses.remove(job.key());
                 setCompressionPending(job.key(), false);
-                mediaDeletionVersion++;
+                AudioLibrary.catalogChanged();
             } else if (followUp && !paused && (job.withSubtitle() || job.compact())) {
                 localTasks.add(job);
                 String pending = job.withSubtitle() ? "等待字幕" : "等待压缩";
-                statuses.put(job.key(), new Status("音频已下载 · " + pending, true));
+                setStatus(job.key(), new Status("音频已下载 · " + pending, true));
             } else {
                 boolean cancelled = job.compression() != null && job.compression().cancelled();
                 String status = cancelled && (!downloading || !result.startsWith("任务失败"))
                         && (paused || COMPACT.equals(job.action()) || !job.withSubtitle())
                         ? "已取消压缩" : paused ? "已暂停，重新开始可继续" : result;
-                statuses.put(job.key(), new Status(status, false));
+                setStatus(job.key(), new Status(status, false));
                 if (completedPart != null) {
                     PlaybackService.cleanFinishedMedia(this, completedPart);
                 }
             }
             if (!destroyed) {
                 schedule();
+            } else if (localJob == null) {
+                transcription.close();
             }
         });
     }
@@ -389,7 +415,7 @@ public final class TransferService extends Service {
         if (!LocalTranscription.hasModel(this)) {
             update(job, "下载转写模型", 0);
         }
-        List<AudioLibrary.Cue> cues = LocalTranscription.transcribe(this, audio, part.duration(),
+        List<AudioLibrary.Cue> cues = LocalTranscription.transcribe(this, transcription, audio, part.duration(),
                 percent -> update(job, "下载转写模型", percent), () -> startProcessing(job, "本机转写"),
                 percent -> update(job, "本机转写", percent));
         if (cues.isEmpty()) {
@@ -441,7 +467,7 @@ public final class TransferService extends Service {
                 found = true;
                 if (!job.withSubtitle()) {
                     iterator.remove();
-                    statuses.put(key, new Status("已取消压缩", false));
+                    setStatus(key, new Status("已取消压缩", false));
                 }
             }
         }
@@ -457,7 +483,7 @@ public final class TransferService extends Service {
         setCompressionPending(key, false);
         Status status = statuses.get(key);
         if (!found || status == null || !status.running()) {
-            statuses.put(key, new Status("已取消压缩", false));
+            setStatus(key, new Status("已取消压缩", false));
         }
     }
 
@@ -555,7 +581,7 @@ public final class TransferService extends Service {
         }
         String text = stage + " · " + percent + "%";
         Status status = new Status(text, true, percent);
-        if (status.equals(statuses.put(job.key(), status))) {
+        if (!setStatus(job.key(), status)) {
             return;
         }
         if (percent % 10 == 0 || percent == 99) {
@@ -651,7 +677,7 @@ public final class TransferService extends Service {
         if (DELETE.equals(job.action())) {
             deletions.remove(job.key());
         }
-        statuses.put(job.key(), new Status("已暂停", false));
+        setStatus(job.key(), new Status("已暂停", false));
         return true;
     }
 
@@ -666,6 +692,9 @@ public final class TransferService extends Service {
     public void onDestroy() {
         destroyed = true;
         pauseQueue(Collections.emptySet());
+        if (localWorker == null) {
+            transcription.close();
+        }
         super.onDestroy();
     }
 

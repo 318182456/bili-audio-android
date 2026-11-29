@@ -16,7 +16,7 @@ import android.widget.Button;
 
 final class AudioUi {
     enum Icon { SEARCH, BOOKMARK, DOWNLOAD, LIBRARY, HEADPHONES, PLAY, PAUSE, LINK, MANAGE, ACCOUNT,
-        BACK, PREVIOUS, NEXT, SETTINGS, CHEVRON_RIGHT, CAPTIONS, CUTS, COMPRESS, RETRY, DELETE, LOGOUT }
+        BACK, PREVIOUS, NEXT, SETTINGS, CAST, CHEVRON_RIGHT, CAPTIONS, CUTS, COMPRESS, RETRY, DELETE, LOGOUT }
 
     record Palette(int paper, int muted, int surface, int subtle, int outline, int accent, int field,
                    int artwork, int page, int gradient, int selected) {}
@@ -121,6 +121,14 @@ final class AudioUi {
                         canvas.drawLine(18, 10, 18, 17, paint);
                         canvas.drawOval(13.6f, 16, 18, 20, paint);
                         canvas.drawLine(18, 10, 21, 11, paint);
+                    }
+                    case CAST -> {
+                        canvas.drawLine(4, 6, 21, 6, paint);
+                        canvas.drawLine(21, 6, 21, 18, paint);
+                        canvas.drawLine(14, 18, 21, 18, paint);
+                        canvas.drawArc(-5, 9, 13, 27, -90, 90, false, paint);
+                        canvas.drawArc(-1, 13, 9, 23, -90, 90, false, paint);
+                        canvas.drawPoint(4, 18, paint);
                     }
                     case HEADPHONES -> {
                         canvas.drawArc(4, 4, 20, 20, 180, 180, false, paint);

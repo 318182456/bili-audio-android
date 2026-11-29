@@ -57,6 +57,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.Executors;
 import java.util.function.IntPredicate;
 
@@ -162,12 +163,18 @@ public final class MainActivity extends AudioActivity {
     private boolean audioReady;
     private long analysisVersion;
     private PlaybackService playing;
+    private ImageButton speakerButton;
+    private TextView playerOutput;
+    private AlertDialog speakerSearch;
     private boolean bound;
     private boolean dragging;
     private boolean showCaptions = true;
     private Bundle exportParts;
+    private final AtomicBoolean catalogUpdateQueued = new AtomicBoolean();
+    private boolean activityStarted;
+    private boolean playerPollPending;
     private long lastBookRefresh;
-    private long lastDeletionVersion;
+    private long lastCatalogVersion;
     private boolean loadingBooks;
     private boolean locateCurrentEpisode;
     private EpisodeFilter episodeFilter = EpisodeFilter.ALL;
@@ -233,7 +240,9 @@ public final class MainActivity extends AudioActivity {
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
             playing = ((PlaybackService.LocalBinder) binder).service();
+            playing.setPlayerVisible(currentPage == Page.PLAYER);
             updatePlayer();
+            schedulePlayerPoll();
         }
 
         @Override public void onServiceDisconnected(ComponentName name) {
@@ -354,6 +363,11 @@ public final class MainActivity extends AudioActivity {
             link.clearFocus();
         }
         currentPage = page;
+        main.removeCallbacks(playerPoll);
+        playerPollPending = false;
+        if (playing != null) {
+            playing.setPlayerVisible(page == Page.PLAYER);
+        }
         updatePageTitle();
         for (Page item : Page.values()) {
             boolean selected = item == page;
@@ -375,6 +389,7 @@ public final class MainActivity extends AudioActivity {
         } else if (page == Page.PLAYER) {
             updatePlayer();
             refreshResume();
+            schedulePlayerPoll();
         } else if (page == Page.DOWNLOAD) {
             renderPart();
         }
@@ -828,8 +843,11 @@ public final class MainActivity extends AudioActivity {
 
     @Override protected void onStart() {
         super.onStart();
+        activityStarted = true;
+        AudioLibrary.addCatalogListener(catalogListener);
         bound = bindService(new Intent(this, PlaybackService.class), connection, Context.BIND_AUTO_CREATE);
-        main.post(poll);
+        catalogListener.run();
+        schedulePlayerPoll();
     }
 
     @Override protected void onResume() {
@@ -842,7 +860,19 @@ public final class MainActivity extends AudioActivity {
     }
 
     @Override protected void onStop() {
-        main.removeCallbacks(poll);
+        activityStarted = false;
+        AudioLibrary.removeCatalogListener(catalogListener);
+        main.removeCallbacks(updateCatalog);
+        main.removeCallbacks(refreshChangedBooks);
+        main.removeCallbacks(playerPoll);
+        catalogUpdateQueued.set(false);
+        playerPollPending = false;
+        if (speakerSearch != null) {
+            speakerSearch.dismiss();
+        }
+        if (playing != null) {
+            playing.setPlayerVisible(false);
+        }
         if (bound) {
             unbindService(connection);
         }
@@ -868,31 +898,70 @@ public final class MainActivity extends AudioActivity {
         super.onSaveInstanceState(state);
     }
 
-    private final Runnable poll = new Runnable() {
+    private final Runnable playerPoll = new Runnable() {
         @Override public void run() {
-            if (currentPage == Page.DOWNLOAD && part != null && (!Objects.equals(transfer, TransferService.status(part))
-                    || audioReady != library.audio(part).isFile()
-                    || analysisVersion != library.analysisVersion(part))) {
-                TransferService.Status status = TransferService.status(part);
-                boolean stageChanged = transfer == null || status == null
-                        || transfer.running() != status.running()
-                        || audioReady != library.audio(part).isFile()
-                        || analysisVersion != library.analysisVersion(part);
-                if (stageChanged) {
+            playerPollPending = false;
+            if (!activityStarted || currentPage != Page.PLAYER) {
+                return;
+            }
+            updatePlayer();
+            if (currentPart() != null) {
+                playerPollPending = true;
+                main.postDelayed(this, playing.playing() || playing.loading() ? 350 : 1200);
+            }
+        }
+    };
+
+    private void schedulePlayerPoll() {
+        if (activityStarted && currentPage == Page.PLAYER && !playerPollPending) {
+            playerPollPending = true;
+            main.post(playerPoll);
+        }
+    }
+
+    private final Runnable refreshChangedBooks = () -> {
+        if (activityStarted && lastCatalogVersion != AudioLibrary.catalogVersion()) {
+            refreshBooks();
+        }
+    };
+
+    private void scheduleChangedBooks() {
+        if (!activityStarted || loadingBooks || (currentPage != Page.MANAGE && currentPage != Page.EPISODES)
+                || lastCatalogVersion == AudioLibrary.catalogVersion()) {
+            return;
+        }
+        main.removeCallbacks(refreshChangedBooks);
+        main.postDelayed(refreshChangedBooks, Math.max(0, 1500 - (SystemClock.uptimeMillis() - lastBookRefresh)));
+    }
+
+    private final Runnable updateCatalog = () -> {
+        catalogUpdateQueued.set(false);
+        if (!activityStarted) {
+            return;
+        }
+        if (currentPage == Page.DOWNLOAD && part != null) {
+            TransferService.Status status = TransferService.status(part);
+            boolean mediaChanged = audioReady != library.audio(part).isFile()
+                    || analysisVersion != library.analysisVersion(part);
+            if (mediaChanged || !Objects.equals(transfer, status)) {
+                if (mediaChanged || transfer == null || status == null || transfer.running() != status.running()) {
                     renderPart();
                 } else {
                     transfer = status;
-                    partStatus.setText(statusText());
+                    this.partStatus.setText(statusText());
                 }
             }
-            if (lastDeletionVersion != TransferService.mediaDeletionVersion()
-                    || SystemClock.uptimeMillis() - lastBookRefresh >= 1500) {
-                refreshBooks();
-            }
-            if (currentPage == Page.PLAYER) {
-                updatePlayer();
-            }
-            main.postDelayed(this, 350);
+        }
+        if (currentPage == Page.MANAGE) {
+            managedList.refreshFileStatuses();
+        }
+        scheduleChangedBooks();
+        schedulePlayerPoll();
+    };
+
+    private final Runnable catalogListener = () -> {
+        if (catalogUpdateQueued.compareAndSet(false, true)) {
+            main.postDelayed(updateCatalog, 200);
         }
     };
 
@@ -1401,7 +1470,7 @@ public final class MainActivity extends AudioActivity {
         String bookId = managedBook;
         loadingBooks = true;
         lastBookRefresh = SystemClock.uptimeMillis();
-        lastDeletionVersion = TransferService.mediaDeletionVersion();
+        lastCatalogVersion = AudioLibrary.catalogVersion();
         catalog.execute(() -> {
             BooksResult result = collectBooks(page, filter, bookId);
             main.post(() -> {
@@ -1432,6 +1501,8 @@ public final class MainActivity extends AudioActivity {
                 }
                 if (page != currentPage) {
                     refreshBooks();
+                } else {
+                    scheduleChangedBooks();
                 }
             });
         });
@@ -2648,6 +2719,15 @@ public final class MainActivity extends AudioActivity {
         playerEpisode.setEllipsize(TextUtils.TruncateAt.END);
         playerEpisode.setPadding(0, dp(3), 0, 0);
         titles.addView(playerEpisode, new LinearLayout.LayoutParams(-1, -2));
+        playerOutput = leadingLabel("", 12, palette.muted());
+        playerOutput.setSingleLine(true);
+        playerOutput.setEllipsize(TextUtils.TruncateAt.END);
+        playerOutput.setPadding(0, dp(2), 0, 0);
+        playerOutput.setVisibility(View.GONE);
+        titles.addView(playerOutput, new LinearLayout.LayoutParams(-1, -2));
+        speakerButton = iconAction(nowPlaying, AudioUi.Icon.CAST, "小爱音箱投送", this::chooseSpeaker);
+        LinearLayout.LayoutParams speakerSpace = (LinearLayout.LayoutParams) speakerButton.getLayoutParams();
+        speakerSpace.setMarginEnd(dp(4));
         iconAction(nowPlaying, AudioUi.Icon.SETTINGS, "播放设置", this::showPlaybackSettings);
         playerPanel.addView(nowPlaying, new LinearLayout.LayoutParams(-1, -2));
         transcript = new CaptionScrubber(this, palette, position -> {
@@ -2712,6 +2792,209 @@ public final class MainActivity extends AudioActivity {
         base.addView(playerPanel, new FrameLayout.LayoutParams(-1, -1));
     }
 
+    private void chooseSpeaker() {
+        PlaybackService service = playing;
+        if (service == null || service.part() == null) {
+            return;
+        }
+        DlnaSpeaker current = service.speakerDevice();
+        if (current != null) {
+            showSpeakerControls(service, current);
+            return;
+        }
+        AlertDialog search = new AlertDialog.Builder(this).setTitle("小爱音箱投送")
+                .setMessage("正在搜索同一 Wi‑Fi 下的音箱…")
+                .setNegativeButton("取消", null).show();
+        speakerSearch = search;
+        Thread worker = new Thread(() -> {
+            List<DlnaSpeaker> devices = Collections.emptyList();
+            String problem = "同一 Wi‑Fi 下未找到音箱。请在小爱音箱 App 的「我的」中开启「DLNA 音乐播放」。";
+            try {
+                devices = DlnaDiscovery.scan(getApplicationContext());
+            } catch (IOException exception) {
+                problem = exception.getMessage();
+            } catch (RuntimeException exception) {
+                problem = "无法搜索音箱，请检查 Wi‑Fi 连接后重试。";
+            }
+            List<DlnaSpeaker> found = devices;
+            String message = problem;
+            main.post(() -> {
+                if (!search.isShowing() || isFinishing() || isDestroyed() || playing != service) {
+                    return;
+                }
+                search.dismiss();
+                if (found.isEmpty()) {
+                    new AlertDialog.Builder(this).setTitle("选择播放设备").setMessage(message)
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("重新搜索", (dialog, which) -> chooseSpeaker()).show();
+                } else {
+                    showSpeakers(service, found);
+                }
+            });
+        }, "dlna-discovery");
+        search.setOnDismissListener(dialog -> {
+            worker.interrupt();
+            if (speakerSearch == search) {
+                speakerSearch = null;
+            }
+        });
+        worker.start();
+    }
+
+    private void showSpeakers(PlaybackService service, List<DlnaSpeaker> devices) {
+        if (playing != service || isFinishing() || isDestroyed()) {
+            return;
+        }
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = column();
+        list.setPadding(dp(16), dp(4), dp(16), 0);
+        scroll.addView(list);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("选择播放设备")
+                .setView(scroll).setNegativeButton("取消", null).create();
+        for (DlnaSpeaker device : devices) {
+            String name = service.speakerLabel(device);
+            LinearLayout entry = row();
+            LinearLayout description = column();
+            description.setGravity(Gravity.CENTER_VERTICAL);
+            description.setMinimumHeight(dp(52));
+            description.setPadding(dp(8), dp(4), dp(8), dp(4));
+            description.setBackground(AudioUi.clickable(this, palette.surface(), 12));
+            description.setFocusable(true);
+            TextView title = leadingLabel(name, 16, palette.paper());
+            title.setMaxLines(2);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            description.addView(title);
+            if (!name.equals(device.name())) {
+                description.addView(leadingLabel(device.name(), 12, palette.muted()));
+            }
+            description.setOnClickListener(view -> {
+                dialog.dismiss();
+                if (playing == service && service.part() != null) {
+                    try {
+                        service.useSpeaker(device);
+                        updatePlayer();
+                    } catch (RuntimeException ignored) {
+                        toast("无法启动音箱投送。");
+                    }
+                }
+            });
+            entry.addView(description, new LinearLayout.LayoutParams(0, -2, 1));
+            Button rename = button(entry, "重命名", () -> {
+                dialog.dismiss();
+                renameSpeaker(service, device, () -> showSpeakers(service, devices));
+            });
+            rename.setTextColor(palette.accent());
+            rename.setContentDescription("重命名 " + name);
+            list.addView(entry, new LinearLayout.LayoutParams(-1, -2));
+        }
+        dialog.show();
+    }
+
+    private void renameSpeaker(PlaybackService service, DlnaSpeaker device, Runnable back) {
+        String current = service.speakerLabel(device);
+        LinearLayout form = column();
+        form.setPadding(dp(22), dp(8), dp(22), 0);
+        EditText name = input("例如 客厅音箱");
+        name.setSingleLine(true);
+        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(Math.max(40, current.length()))});
+        name.setText(current);
+        name.selectAll();
+        form.addView(name, new LinearLayout.LayoutParams(-1, -2));
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle("重命名音箱")
+                .setMessage(device.name()).setView(form).setPositiveButton("保存", null)
+                .setNegativeButton("取消", null);
+        if (!current.equals(device.name())) {
+            builder.setNeutralButton("恢复原名", (dialog, which) -> service.renameSpeaker(device, device.name()));
+        }
+        AlertDialog dialog = builder.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String value = name.getText().toString().trim();
+            if (value.isEmpty()) {
+                name.setError("请输入音箱名称");
+                return;
+            }
+            service.renameSpeaker(device, value);
+            dialog.dismiss();
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (playing == service && !isFinishing() && !isDestroyed()) {
+                updatePlayer();
+                back.run();
+            }
+        });
+    }
+
+    private void showSpeakerControls(PlaybackService service, DlnaSpeaker device) {
+        if (playing != service || service.speakerDevice() != device) {
+            return;
+        }
+        LinearLayout controls = column();
+        controls.setPadding(dp(22), dp(10), dp(22), 0);
+        controls.addView(leadingLabel(service.speakerLabel(device), 17, palette.paper()));
+        TextView status = leadingLabel(device.hasVolume() ? "正在读取音箱音量…" : "这台音箱未提供音量控制",
+                14, palette.muted());
+        controls.addView(status, spaced());
+
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("小爱音箱投送").setView(controls)
+                .setPositiveButton("切回手机", (closed, which) -> {
+                    if (playing == service && service.speakerDevice() == device) {
+                        service.usePhone();
+                        updatePlayer();
+                    }
+                }).setNeutralButton("重命名", (closed, which) ->
+                        renameSpeaker(service, device, () -> showSpeakerControls(service, device)))
+                .setNegativeButton("关闭", null).create();
+        if (device.hasVolume()) {
+            SeekBar volume = new SeekBar(this);
+            volume.setMax(100);
+            volume.setEnabled(false);
+            volume.setContentDescription("音箱音量");
+            controls.addView(volume, new LinearLayout.LayoutParams(-1, dp(48)));
+            Runnable apply = () -> service.speakerVolume(device, volume.getProgress(), value -> {
+                if (dialog.isShowing() && value < 0) {
+                    status.setText("无法调节音箱音量，请重试。");
+                }
+            });
+            volume.setOnSeekBarChangeListener(new SeekListener() {
+                private boolean touching;
+
+                @Override public void onStartTrackingTouch(SeekBar bar) {
+                    touching = true;
+                    main.removeCallbacks(apply);
+                }
+
+                @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                    if (fromUser) {
+                        status.setText("音箱音量 " + value + "%");
+                        if (!touching) {
+                            main.removeCallbacks(apply);
+                            main.postDelayed(apply, 250);
+                        }
+                    }
+                }
+
+                @Override public void onStopTrackingTouch(SeekBar bar) {
+                    touching = false;
+                    apply.run();
+                }
+            });
+            dialog.show();
+            service.speakerVolume(device, -1, value -> {
+                if (dialog.isShowing()) {
+                    volume.setEnabled(true);
+                    if (value < 0) {
+                        status.setText("无法读取音箱音量，可拖动调整。");
+                    } else {
+                        volume.setProgress(value);
+                        status.setText("音箱音量 " + value + "%");
+                    }
+                }
+            });
+        } else {
+            dialog.show();
+        }
+    }
+
     private void showPlaybackSettings() {
         PlaybackService service = playing;
         if (service == null) {
@@ -2727,12 +3010,14 @@ public final class MainActivity extends AudioActivity {
                 service.setMix(value);
             }
         });
-        settings.addView(simultaneous, new LinearLayout.LayoutParams(-1, dp(44)));
+        simultaneous.setEnabled(service.speakerName() == null);
+        settings.addView(simultaneous, new LinearLayout.LayoutParams(-1, dp(48)));
         settings.addView(label("本应用音量", 14, palette.muted()), spaced());
         SeekBar volume = new SeekBar(this);
         volume.setMax(100);
         volume.setProgress(Math.round(service.volume() * 100));
         volume.setContentDescription("本应用音量");
+        volume.setEnabled(service.speakerName() == null);
         volume.setOnSeekBarChangeListener(new SeekListener() {
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
                 if (fromUser && playing == service) {
@@ -2783,6 +3068,15 @@ public final class MainActivity extends AudioActivity {
         showArtwork(playerCover, playing.artwork());
         setTextIfChanged(playerTitle, playing.title());
         setTextIfChanged(playerEpisode, episode > 0 ? library.episodeNames(source.bvid()).label(episode) : source.label());
+        String output = playing.speakerName();
+        boolean casting = output != null;
+        setTextIfChanged(playerOutput, output == null ? "" : "投送到 " + output);
+        playerOutput.setVisibility(casting ? View.VISIBLE : View.GONE);
+        if (casting != speakerButton.isSelected()) {
+            speakerButton.setSelected(casting);
+            speakerButton.setImageDrawable(AudioUi.icon(AudioUi.Icon.CAST, casting ? palette.accent() : palette.paper()));
+            speakerButton.setContentDescription(casting ? "管理小爱音箱投送" : "小爱音箱投送");
+        }
         PlaybackService.CaptionTrack track = playing.captionTrack();
         transcript.update(track, playing.position(), playing.duration(), showCaptions);
         if (captions.isSelected() != showCaptions) {
@@ -2804,7 +3098,9 @@ public final class MainActivity extends AudioActivity {
         }
         toggle.setEnabled(!playing.loading());
         toggle.setContentDescription(playing.loading() ? "加载中" : isPlaying ? "暂停" : "播放");
-        setTextIfChanged(speed, playing.speed() + "×");
+        speed.setEnabled(!casting);
+        speed.setAlpha(casting ? .58f : 1f);
+        setTextIfChanged(speed, casting ? "1.0×" : playing.speed() + "×");
     }
 
     private static void setTextIfChanged(TextView target, String text) {
@@ -2814,7 +3110,7 @@ public final class MainActivity extends AudioActivity {
     }
 
     private void chooseSpeed() {
-        if (playing == null) {
+        if (playing == null || playing.speakerName() != null) {
             return;
         }
         float[] options = {0.8f, 1f, 1.15f, 1.25f, 1.5f, 1.75f, 2f};
