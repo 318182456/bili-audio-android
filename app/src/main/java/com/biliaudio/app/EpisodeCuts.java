@@ -21,6 +21,11 @@ final class EpisodeCuts {
 
     private EpisodeCuts() {}
 
+    static boolean announces(String text, int expected) {
+        Matcher match = ANNOUNCEMENT.matcher(text);
+        return match.find() && number(match.group(1)) == expected;
+    }
+
     static List<Integer> verifiedChapters(AudioLibrary.Part part) {
         // The first upload part was checked against all five spoken episode titles.
         if (part.cid() == 41274903613L && part.bvid().equals("BV1Tv8Q6KEyw") && part.count() == 5) {

@@ -431,7 +431,13 @@ final class AudioFiles {
         decode(file, callback);
     }
 
-    private static void decode(File file, int start, int end, WindowCallback callback) throws IOException {
+    static void decodeEpisode(File file, AudioLibrary.Segment clip, WindowCallback callback) throws IOException {
+        if (!decode(file, Math.max(0, clip.start() - 1000), clip.end(), clip.start(), callback)) {
+            throw new IOException("无法定位本集音频。");
+        }
+    }
+
+    static void decode(File file, int start, int end, WindowCallback callback) throws IOException {
         decode(file, start, end, 0, callback);
     }
 
@@ -445,7 +451,7 @@ final class AudioFiles {
             int index = audioTrack(extractor);
             extractor.selectTrack(index);
             MediaFormat format = extractor.getTrackFormat(index);
-            if (window > 0 && (extractor.getSampleTime() != 0
+            if (window > 0 && end == Integer.MAX_VALUE && (extractor.getSampleTime() != 0
                     || !MediaFormat.MIMETYPE_AUDIO_AAC.equals(format.getString(MediaFormat.KEY_MIME)))) {
                 return false;
             }

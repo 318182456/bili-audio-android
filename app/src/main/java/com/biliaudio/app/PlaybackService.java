@@ -58,6 +58,62 @@ public final class PlaybackService extends Service {
     private static final int SPEAKER_POLL_MS = 1000;
     private static final int SPEAKER_END_MARGIN_MS = 2500;
     private static PlaybackService active;
+    private static volatile List<EpisodePlan.Target> wanted = Collections.emptyList();
+    private final java.util.Set<EpisodePlan.Target> requested = new java.util.HashSet<>();
+    private long lastRequest;
+    private boolean subtitlesVisible = true;
+
+    static boolean wantsEpisode(AudioLibrary.Part part, int number) {
+        return wanted.contains(new EpisodePlan.Target(part, number));
+    }
+
+    void setSubtitlesVisible(boolean visible) {
+        if (subtitlesVisible == visible) return;
+        subtitlesVisible = visible;
+        resetEpisodePlan();
+    }
+
+    private void resetEpisodePlan() {
+        requested.clear();
+        wanted = preview || part == null || !subtitlesVisible ? Collections.emptyList()
+                : EpisodePlan.from(title.parts(), part, episodeNumber());
+        lastRequest = 0;
+    }
+
+    private void prepareSubtitles(long now) {
+        if (wanted.isEmpty() || now - lastRequest < 1000 || !prepared) return;
+        lastRequest = now;
+        reloadCaptions();
+        for (EpisodePlan.Target target : wanted) {
+            AudioLibrary.Part source = target.part();
+            TransferService.Status state = TransferService.status(source);
+            if (state != null && state.running()) return;
+            if (requested.contains(target)) continue;
+            if (source.equals(part)) {
+                AudioLibrary.Segment clip = segments.get(target.number() - part.first());
+                if (clip.hasCaptions(analysis.cues())) {
+                    requested.add(target);
+                    continue;
+                }
+            }
+            if (!library.audio(source).isFile() || !LocalTranscription.hasModel(this)) return;
+            requested.add(target);
+            requestEpisode(source, target.number());
+            return;
+        }
+    }
+
+    boolean requestEpisode(AudioLibrary.Part source, int episode) {
+        try {
+            startForegroundService(new Intent(this, TransferService.class).setAction(TransferService.EPISODE)
+                    .putExtra(TransferService.EXTRA_BVID, source.bvid())
+                    .putExtra(TransferService.EXTRA_PARTS, new long[]{source.cid()})
+                    .putExtra(TransferService.EPISODE, episode));
+            return true;
+        } catch (IllegalStateException | SecurityException ignored) {
+            return false;
+        }
+    }
 
     final class LocalBinder extends Binder {
         PlaybackService service() {
@@ -257,6 +313,7 @@ public final class PlaybackService extends Service {
         index = selected;
         AudioLibrary.catalogChanged();
         preview = previewing;
+        resetEpisodePlan();
         String prefix = part.bvid() + ".skip.";
         skipSettings = new EpisodeSkip(preferences.getBoolean(prefix + "auto", false),
                 preferences.getInt(prefix + "intro", 0), preferences.getInt(prefix + "outro", 0));
@@ -734,6 +791,7 @@ public final class PlaybackService extends Service {
             }
             releasePlayer();
             part = null;
+            resetEpisodePlan();
             AudioLibrary.catalogChanged();
             title = null;
             cover = null;
@@ -1111,7 +1169,7 @@ public final class PlaybackService extends Service {
                     }
                 }
             }
-            if (useNovel && captions.isEmpty()) novelStatus = "原著字幕需要带时间的字幕";
+            if (useNovel && captions.isEmpty()) novelStatus = "等待本集时间轴";
             boolean aligning = !captions.isEmpty() && hasOutput();
             List<AudioLibrary.Cue> initialCues = aligning ? Collections.emptyList() : CaptionText.format(captions);
             CaptionTrack initial = new CaptionTrack(part, clip.start(), clip.end(), analysisVersion,
@@ -1208,6 +1266,7 @@ public final class PlaybackService extends Service {
                 return;
             }
             long now = SystemClock.elapsedRealtime();
+            prepareSubtitles(now);
             if (now - lastProgressSave >= 15_000) {
                 saveProgress();
             }
@@ -1454,6 +1513,7 @@ public final class PlaybackService extends Service {
         unregisterReceiver(playbackEvents);
         session.release();
         if (active == this) {
+            wanted = Collections.emptyList();
             active = null;
         }
         if (previous != null) {

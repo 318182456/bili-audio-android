@@ -75,10 +75,8 @@ final class LocalTranscription {
         }
     }
 
-    static List<AudioLibrary.Cue> transcribe(Context context, Session session, File audio, int duration,
-                                           IntConsumer modelProgress, Runnable modelReady,
-                                           IntConsumer progress)
-            throws IOException, JSONException {
+    static OfflineRecognizer prepare(Context context, Session session, IntConsumer modelProgress,
+                                     Runnable modelReady) throws IOException {
         File directory = modelDirectory(context);
         OfflineRecognizer recognizer;
         synchronized (MODELS) {
@@ -88,23 +86,53 @@ final class LocalTranscription {
             recognizer = session.get(model, tokens);
         }
 
+        return recognizer;
+    }
+
+    static List<AudioLibrary.Cue> episode(OfflineRecognizer recognizer, File audio, AudioLibrary.Segment clip,
+                                          IntConsumer progress) throws IOException {
+        Transcript transcript = new Transcript();
+        AsrPipeline.decodeEpisode(audio, clip, (samples, start, length) -> {
+            recognize(recognizer, transcript, samples, start, Math.min(length, clip.end() - start));
+            progress.accept((int) Math.min(99, (long) (start + length - clip.start()) * 100
+                    / (clip.end() - clip.start())));
+        });
+        List<AudioLibrary.Cue> result = new ArrayList<>();
+        for (AudioLibrary.Cue cue : transcript.cues) {
+            if (cue.start() >= clip.start() && cue.start() < clip.end()) {
+                result.add(new AudioLibrary.Cue(cue.start(), Math.min(cue.end(), clip.end()), cue.text()));
+            }
+        }
+        return result;
+    }
+
+    private static void recognize(OfflineRecognizer recognizer, Transcript transcript, float[] samples,
+                                  int start, int length) {
+        OfflineStream stream = recognizer.createStream();
+        try {
+            stream.acceptWaveform(samples, AudioFiles.ASR_RATE);
+            recognizer.decode(stream);
+            transcript.append(recognizer.getResult(stream), start, length);
+        } finally {
+            stream.release();
+        }
+    }
+
+    static List<AudioLibrary.Cue> transcribe(Context context, Session session, File audio, int duration,
+                                           IntConsumer modelProgress, Runnable modelReady,
+                                           IntConsumer progress)
+            throws IOException, JSONException {
+        OfflineRecognizer recognizer = prepare(context, session, modelProgress, modelReady);
         File checkpoint = new File(audio.getPath() + ".asr");
         Transcript transcript = new Transcript(checkpoint);
         try {
             int nextWindow = transcript.lastWindow < 0 ? 0
                     : (int) Math.min(Integer.MAX_VALUE, (long) transcript.lastWindow + AudioFiles.ASR_WINDOW_STEP_MS);
-            AudioFiles.decodeFromWindow(audio, nextWindow, (samples, start, length) -> {
+            AsrPipeline.decode(audio, nextWindow, (samples, start, length) -> {
                 if (start <= transcript.lastWindow) {
                     return;
                 }
-                OfflineStream stream = recognizer.createStream();
-                try {
-                    stream.acceptWaveform(samples, AudioFiles.ASR_RATE);
-                    recognizer.decode(stream);
-                    transcript.append(recognizer.getResult(stream), start, length);
-                } finally {
-                    stream.release();
-                }
+                recognize(recognizer, transcript, samples, start, length);
                 transcript.lastWindow = start;
                 if (transcript.lastWindow % (3 * AudioFiles.ASR_WINDOW_STEP_MS) == 0) {
                     transcript.save();
@@ -244,6 +272,8 @@ final class LocalTranscription {
         private int savedWindow = -1;
         private int savedCues;
         private long savedLength;
+
+        Transcript() { checkpoint = null; }
 
         Transcript(File checkpoint) throws IOException, JSONException {
             this.checkpoint = checkpoint;

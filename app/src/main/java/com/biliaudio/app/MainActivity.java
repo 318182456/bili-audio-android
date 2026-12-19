@@ -247,6 +247,7 @@ public final class MainActivity extends AudioActivity {
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
             playing = ((PlaybackService.LocalBinder) binder).service();
+            playing.setSubtitlesVisible(showCaptions);
             playing.setPlayerVisible(currentPage == Page.PLAYER);
             updatePlayer();
             schedulePlayerPoll();
@@ -1222,7 +1223,7 @@ public final class MainActivity extends AudioActivity {
         if (!audioReady && !working) {
             LinearLayout download = row();
             weightedButton(download, "下载音频", false, () -> submit(active, false));
-            weightedButton(download, "音频和 AI 字幕", true, () -> submit(active, true));
+            weightedButton(download, "下载并分集", true, () -> submit(active, true));
             card.addView(download, spaced());
         }
         if (working) {
@@ -1255,10 +1256,10 @@ public final class MainActivity extends AudioActivity {
         if (audioReady && !working) {
             LinearLayout files = row();
             if (loaded.cues().isEmpty()) {
-                weightedButton(files, "获取 AI 字幕", false, () -> fetchSubtitles(active.label(), () ->
+                weightedButton(files, "获取站内字幕", false, () -> fetchSubtitles(active.label(), () ->
                         startTask(TransferService.SUBTITLE, active.bvid(), new long[]{active.cid()}, true, null)));
             }
-            weightedButton(files, "离线转写", false, () -> transcribeOffline(Collections.singletonList(active)));
+            weightedButton(files, "整段转写", false, () -> transcribeOffline(Collections.singletonList(active)));
             card.addView(files, spaced());
         }
         workspace.addView(card);
@@ -1543,13 +1544,13 @@ public final class MainActivity extends AudioActivity {
         if (!withAudio.isEmpty()) {
             sheet.section("字幕与分集");
             String count = partCount(withAudio.size());
-            sheet.action(AudioUi.Icon.CAPTIONS, "获取 AI 字幕", "优先使用 B 站字幕", count, () ->
+            sheet.action(AudioUi.Icon.CAPTIONS, "获取站内字幕", "优先使用 B 站字幕", count, () ->
                     fetchSubtitles(count, () -> submitGrouped(TransferService.SUBTITLE, taskParts(withAudio), true, null)));
             if (!splittable.isEmpty()) {
-                sheet.action(AudioUi.Icon.CUTS, "重新识别分集", "用已有字幕和章节时间重算", partCount(splittable.size()),
-                        () -> submitGrouped(TransferService.REDETECT_CUTS, taskParts(splittable), false, null));
+                sheet.action(AudioUi.Icon.CUTS, "重新识别分集", "先用字幕和章节，缺失时只识别报幕", partCount(splittable.size()),
+                        () -> fetchSubtitles(count, () -> submitGrouped(TransferService.REDETECT_CUTS, taskParts(splittable), false, null)));
             }
-            sheet.action(AudioUi.Icon.HEADPHONES, "手动离线转写", null, count, () -> transcribeOffline(withAudio));
+            sheet.action(AudioUi.Icon.HEADPHONES, "手动整段转写", null, count, () -> transcribeOffline(withAudio));
         }
         if (!running.isEmpty() || !retryable.isEmpty()) {
             sheet.section("后台任务");
@@ -1580,7 +1581,7 @@ public final class MainActivity extends AudioActivity {
         OperationSheet sheet = new OperationSheet(this, "重试未完成", count);
         sheet.action(AudioUi.Icon.HEADPHONES, "仅音频", null, null,
                 () -> submitGrouped(TransferService.DOWNLOAD, taskParts(parts), false, null));
-        sheet.action(AudioUi.Icon.CAPTIONS, "音频和 AI 字幕", null, null,
+        sheet.action(AudioUi.Icon.CAPTIONS, "下载并分集", null, null,
                 () -> fetchSubtitles(count, () -> submitGrouped(TransferService.DOWNLOAD, taskParts(parts), true, null)));
         sheet.show();
     }
@@ -1701,12 +1702,12 @@ public final class MainActivity extends AudioActivity {
                         continue;
                     }
                     EpisodeFilter condition = filter == ManageFilter.CUTS ? EpisodeFilter.CUTS : EpisodeFilter.CAPTIONS;
-                    if (!condition.includes(episodeIndex(source, names).entries().get(0))) {
+                    if (episodeIndex(source, names).entries().stream().noneMatch(condition::includes)) {
                         continue;
                     }
                 }
                 String state = pendingCaptions && (job == null || !job.unfinished())
-                        ? "字幕未完成" : statusLabel(job, audio, stored);
+                        ? "整段转写有断点" : statusLabel(job, audio, stored);
                 if ((filter == ManageFilter.CUTS || filter == ManageFilter.CAPTIONS) && (job == null || !job.unfinished())) {
                     state = filter.label;
                 }
@@ -2059,13 +2060,8 @@ public final class MainActivity extends AudioActivity {
         read.setEnabled(false);
         search.setText("查找中…");
         catalog.execute(() -> {
-            List<EpisodeNames.Album> results;
-            try {
-                results = EpisodeNames.searchAlbums(this, keyword);
-            } catch (IOException error) {
-                results = null;
-            }
-            List<EpisodeNames.Album> albums = results;
+            EpisodeNames.Search result = EpisodeNames.searchAlbums(this, keyword);
+            List<EpisodeNames.Album> albums = result.albums();
             main.post(() -> {
                 if (!sourceDialog.isShowing() || isFinishing() || isDestroyed()) {
                     return;
@@ -2073,11 +2069,12 @@ public final class MainActivity extends AudioActivity {
                 search.setEnabled(true);
                 read.setEnabled(true);
                 search.setText("自动查找");
-                if (albums == null || albums.isEmpty()) {
-                    input.setError(albums == null ? "暂时无法查找专辑，可重试或粘贴专辑链接。"
+                if (albums.isEmpty()) {
+                    input.setError(!result.warning().isEmpty() ? result.warning()
                             : "没有找到同名专辑，可换书名或粘贴原著链接。");
                     return;
                 }
+                if (!result.warning().isEmpty()) toast(result.warning());
                 ArrayAdapter<EpisodeNames.Album> choices = new ArrayAdapter<>(this, 0, albums) {
                     @Override public View getView(int position, View convertView, ViewGroup parent) {
                         LinearLayout row = (LinearLayout) convertView;
@@ -2181,10 +2178,10 @@ public final class MainActivity extends AudioActivity {
                 AudioLibrary.Segment episode = segments.get(index);
                 String number = episode.number() == 0 ? source.label() : names.label(episode.number());
                 boolean pending = episode.number() == 0;
-                boolean hasSubtitles = !data.cues().isEmpty();
+                boolean hasSubtitles = episode.hasCaptions(data.cues());
                 String state = hasSubtitles ? "待分集 · 已定位 " + data.starts().size() + "/" + (source.count() - 1)
-                        + " 处分集位置" : "待分集 · 缺字幕";
-                String detail = (pending ? state : "P" + source.page() + (hasSubtitles ? "" : " · 缺字幕"))
+                        + " 处分集位置" : "待分集 · 可识别报幕";
+                String detail = (pending ? state : "P" + source.page() + (hasSubtitles ? "" : " · 播放时生成字幕"))
                         + " · " + AudioLibrary.time(episode.end() - episode.start());
                 entries.add(new BookSections.Entry(source, pending ? -1 : index, number, detail, true, true,
                         episode.start(), episode.end(), hasSubtitles, Collections.emptyList()));
@@ -2232,7 +2229,7 @@ public final class MainActivity extends AudioActivity {
 
     private void showPendingEpisode(AudioLibrary.Part source) {
         new AlertDialog.Builder(this).setTitle(source.label())
-                .setItems(new String[]{"播放整段", "重新识别分集", "手动离线转写", "手动调整分集位置"}, (ignored, index) -> {
+                .setItems(new String[]{"播放整段", "重新识别分集", "手动整段转写", "手动调整分集位置"}, (ignored, index) -> {
                     switch (index) {
                         case 0 -> launchPlayback(source.bvid(), source.cid(), 0, -1);
                         case 1 -> identifyEpisodes(source);
@@ -2247,34 +2244,8 @@ public final class MainActivity extends AudioActivity {
             toast("请先下载音频。");
             return;
         }
-        toast("正在重新识别分集…");
-        catalog.execute(() -> {
-            try {
-                AudioLibrary.Analysis result = library.resolveCuts(source, true);
-                main.post(() -> {
-                    if (isFinishing() || isDestroyed()) {
-                        return;
-                    }
-                    if (!result.confirmed() && result.cues().isEmpty() && library.audio(source).isFile()) {
-                        Runnable fetch = () -> {
-                            startTask(TransferService.SUBTITLE, source.bvid(), new long[]{source.cid()}, true, null);
-                            toast("正在获取字幕并识别分集");
-                        };
-                        fetchSubtitles(source.label(), fetch);
-                        return;
-                    }
-                    refreshBooks();
-                    if (result.confirmed()) {
-                        toast("分集已就绪，共 " + (result.starts().size() + 1) + " 集");
-                    } else {
-                        toast("已定位 " + result.starts().size() + "/" + (source.count() - 1)
-                                + " 处分集位置，可继续整段播放");
-                    }
-                });
-            } catch (IOException | JSONException error) {
-                main.post(() -> toast("暂时无法识别分集，请重试。"));
-            }
-        });
+        fetchSubtitles(source.label(), () -> startTask(TransferService.REDETECT_CUTS, source.bvid(),
+                new long[]{source.cid()}, false, null));
     }
 
     private void manageDownload(AudioLibrary.Title book, BookSections.Entry item) {
@@ -2311,7 +2282,7 @@ public final class MainActivity extends AudioActivity {
             if (library.audio(source).isFile()) {
                 labels.add("导出分集");
                 actions.add(() -> chooseExport(source));
-                labels.add("手动离线转写");
+                labels.add("手动整段转写");
                 actions.add(() -> transcribeOffline(Collections.singletonList(source)));
                 labels.add(compressionPending ? "继续压缩" : "压缩音频");
                 actions.add(() -> {
@@ -2325,7 +2296,7 @@ public final class MainActivity extends AudioActivity {
                 labels.add("继续下载音频");
                 actions.add(() -> submit(source, false));
             }
-            labels.add(library.audio(source).isFile() ? "获取或重试 AI 字幕" : "继续下载音频和 AI 字幕");
+            labels.add(library.audio(source).isFile() ? "获取站内字幕并分集" : "继续下载并分集");
             actions.add(() -> submit(source, true));
             labels.add(item.stored() ? "删除本地文件" : "移除任务记录");
             actions.add(() -> confirmDelete(source, item.stored()));
@@ -2544,7 +2515,7 @@ public final class MainActivity extends AudioActivity {
                 })
                 .setNegativeButton("取消", null)
                 .setNeutralButton("下载音频", (box, value) -> submitBatch(selected, checked, false))
-                .setPositiveButton("音频和 AI 字幕", (box, value) -> submitBatch(selected, checked, true))
+                .setPositiveButton("下载并分集", (box, value) -> submitBatch(selected, checked, true))
                 .create();
         selectAll.setOnClickListener(view -> {
             boolean value = dialog.getListView().getCheckedItemCount() < checked.length;
@@ -2618,7 +2589,7 @@ public final class MainActivity extends AudioActivity {
         if (LocalTranscription.hasModel(this)) {
             start.run();
         } else {
-            new OperationSheet(this, "手动离线转写", partCount(sources.size()))
+            new OperationSheet(this, "手动整段转写", partCount(sources.size()))
                     .confirm("需要约 240 MB 的离线模型。可以立即下载，或在账号页导入模型 ZIP。",
                             "下载模型并开始", false, start);
         }
@@ -2641,8 +2612,8 @@ public final class MainActivity extends AudioActivity {
         if (LocalTranscription.hasModel(this)) {
             action.run();
         } else {
-            new OperationSheet(this, "生成 AI 字幕", scope)
-                    .confirm("优先保存可用的 B 站字幕。缺失时会下载约 240 MB 的模型，并在手机上转写。",
+            new OperationSheet(this, "下载并分集", scope)
+                    .confirm("优先使用 B 站字幕。需要识别报幕时会下载约 240 MB 的模型，不转写整段正文。",
                             "开始", false, action);
         }
     }
@@ -3028,6 +2999,24 @@ public final class MainActivity extends AudioActivity {
                     renderAccount(platform, name, failed);
                 }
             });
+        } else if (platform == PlatformAccount.LANREN) {
+            catalog.execute(() -> {
+                LanrenSession.State state = LanrenSession.check(this, true);
+                main.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    switch (state) {
+                        case ACTIVE -> renderAccount(platform, "已登录 · 自动续期", false);
+                        case SIGNED_OUT -> renderAccount(platform, null, false);
+                        case UNKNOWN -> renderAccount(platform, null, true);
+                        case VERIFY -> {
+                            renderAccount(platform, null, false);
+                            row.status().setText("需网页验证");
+                            row.action().setText("验证");
+                            row.action().setContentDescription("懒人听书 验证");
+                        }
+                    }
+                });
+            });
         } else {
             renderAccount(platform, platform.provider.hasSession(this) ? "会话已保存" : null, false);
         }
@@ -3054,6 +3043,10 @@ public final class MainActivity extends AudioActivity {
 
     private void manageAccount(PlatformAccount platform, String status) {
         OperationSheet sheet = new OperationSheet(this, platform.label + "账号", status);
+        if (platform == PlatformAccount.LANREN) {
+            sheet.action(AudioUi.Icon.ACCOUNT, "打开官网验证", "保留当前会话", null,
+                    () -> startActivity(platform.loginIntent(this)));
+        }
         sheet.action(AudioUi.Icon.ACCOUNT, "切换账号", "退出当前会话并打开官网", null, () -> signOut(platform, true));
         sheet.action(AudioUi.Icon.LOGOUT, "退出登录", null, null, () -> signOut(platform, false));
         sheet.show();
@@ -3190,6 +3183,27 @@ public final class MainActivity extends AudioActivity {
         weightedButton(tools, "选集", false, this::showEpisodes);
         speed = weightedButton(tools, "1.0×", false, this::chooseSpeed);
         captions = weightedButton(tools, "字幕", false, () -> {
+            AudioLibrary.Part source = currentPart();
+            if (source == null) return;
+            PlaybackService.CaptionTrack track = playing.captionTrack();
+            if (track.cues().isEmpty() && !track.aligning()) {
+                int episode = playing.episodeNumber();
+                if (episode <= 0) {
+                    identifyEpisodes(source);
+                    return;
+                }
+                if (!LocalTranscription.hasModel(this)) {
+                    new OperationSheet(this, "播放字幕", "第 " + episode + " 集")
+                            .confirm("下载约 240 MB 的离线模型，播放时自动转写本集和后两集。",
+                                    "下载并开启", false, () -> {
+                                        if (!source.equals(currentPart()) || playing.episodeNumber() != episode) return;
+                                        showCaptions = true;
+                                        playing.setSubtitlesVisible(true);
+                                        if (!playing.requestEpisode(source, episode)) toast("无法启动转写，请重试");
+                                    });
+                    return;
+                }
+            }
             showCaptions = !showCaptions;
             updatePlayer();
         });
@@ -3670,8 +3684,17 @@ public final class MainActivity extends AudioActivity {
             speakerButton.setImageDrawable(AudioUi.icon(AudioUi.Icon.CAST, casting ? palette.accent() : palette.paper()));
             speakerButton.setContentDescription(casting ? "管理小爱音箱投送" : "小爱音箱投送");
         }
+        playing.setSubtitlesVisible(showCaptions);
         PlaybackService.CaptionTrack track = playing.captionTrack();
         String status = showCaptions ? playing.novelStatus() : "";
+        if (showCaptions && !track.aligning() && track.cues().isEmpty()) {
+            TransferService.Status task = TransferService.status(source);
+            if (task != null && task.running()) status = task.text();
+            else if (episode <= 0) status = "点字幕识别分集";
+            else if (!LocalTranscription.hasModel(this)) status = "点字幕下载离线模型";
+            else if (task != null && task.unfinished()) status = task.text();
+            else status = "播放时自动生成字幕";
+        }
         if (casting) status = "投送到 " + output + (status.isEmpty() ? "" : " · " + status);
         setTextIfChanged(playerOutput, status);
         playerOutput.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
@@ -3681,9 +3704,7 @@ public final class MainActivity extends AudioActivity {
             captions.setBackground(AudioUi.clickable(this, showCaptions ? palette.selected() : palette.subtle(), 12));
             captions.setContentDescription(showCaptions ? "隐藏字幕" : "显示字幕");
         }
-        boolean hasCaptions = track.aligning() || !track.cues().isEmpty();
-        captions.setEnabled(hasCaptions);
-        captions.setAlpha(hasCaptions ? 1f : .58f);
+        captions.setEnabled(true);
         setTextIfChanged(playerError, playing.error());
         playerError.setVisibility(playing.error().isEmpty() ? View.GONE : View.VISIBLE);
         updateTimeline();

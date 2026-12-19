@@ -51,15 +51,17 @@ final class EpisodeNames {
     record DirectoryPage(List<String> titles, int totalPages, String marker) {}
     record Album(String url, String title, String narrator, int episodes, String platform) {}
 
-    static List<Album> searchAlbums(Context context, String name) throws IOException {
+    record Search(List<Album> albums, String warning) {}
+
+    static Search searchAlbums(Context context, String name) {
         String title = searchKey(name);
         if (title.isEmpty()) {
-            return Collections.emptyList();
+            return new Search(Collections.emptyList(), "");
         }
         String keyword = Uri.encode(name);
         String agent = WebSettings.getDefaultUserAgent(context);
         List<Album> results = new ArrayList<>();
-        boolean failed = false;
+        List<String> warnings = new ArrayList<>();
         for (CatalogLoginActivity.Provider provider : CatalogLoginActivity.Provider.values()) {
             boolean lanren = provider == CatalogLoginActivity.Provider.LANREN;
             String referer = lanren ? "https://m.lrts.me/search?keyword=" + keyword + "&tabIndex=1"
@@ -69,9 +71,19 @@ final class EpisodeNames {
                     : "https://www.ximalaya.com/revision/search?core=album&kw=" + keyword
                             + "&page=1&rows=20&spellchecker=true";
             try {
-                results.addAll(parseAlbums(read(address, referer, provider.cookies(address), agent), provider));
+                String response = lanren ? LanrenSession.request(context, address, referer, agent)
+                        : read(address, referer, provider.cookies(address), agent);
+                List<Album> matches = parseAlbums(response, provider);
+                if (lanren && title.length() > 4 && matches.stream().noneMatch(a -> matchesTitle(a.title(), title))) {
+                    String suffix = Uri.encode(title.substring(title.length() - 4));
+                    matches = parseAlbums(LanrenSession.request(context, address.replace(keyword, suffix),
+                            referer.replace(keyword, suffix), agent), provider);
+                }
+                results.addAll(matches);
             } catch (IOException | JSONException error) {
-                failed = true;
+                String message = error.getMessage();
+                warnings.add(lanren && message != null && message.contains("懒人听书")
+                        ? message : provider.label + "暂时无法搜索");
             }
         }
         try {
@@ -79,13 +91,23 @@ final class EpisodeNames {
                     + "&page=1&pagesize=20&include=channel_ondemand";
             results.addAll(parseQingtingAlbums(read(address, "https://www.qtfm.cn/", "", agent)));
         } catch (IOException | JSONException error) {
-            failed = true;
+            warnings.add("蜻蜓 FM 暂时无法搜索");
         }
-        results.removeIf(album -> !searchKey(album.title()).contains(title));
-        if (results.isEmpty() && failed) {
-            throw new IOException("暂时无法查找专辑，可重试或直接粘贴专辑链接。");
-        }
-        return results;
+        results.removeIf(album -> !matchesTitle(album.title(), title));
+        return new Search(results, String.join(" · ", warnings));
+    }
+
+    static boolean matchesTitle(String album, String query) {
+        String title = searchKey(album);
+        String key = searchKey(query);
+        if (key.isEmpty()) return false;
+        if (title.contains(key)) return true;
+        if (key.length() < 6) return false;
+        int start = title.indexOf(key.substring(0, key.length() - 4));
+        if (start < 0) return false;
+        int end = start + key.length() - 4;
+        int suffix = title.indexOf(key.substring(key.length() - 4), end);
+        return suffix >= end && suffix <= end + 4;
     }
 
     private static String searchKey(String title) {
@@ -204,7 +226,7 @@ final class EpisodeNames {
         if (source.startsWith("https://m.lrts.me/")) {
             String address = "https://m.lrts.me/ajax/getBookMenu?bookId=" + id + "&pageNum=" + page
                     + "&pageSize=" + LANREN_PAGE_SIZE + "&sortType=0&isUp=0";
-            return parseLanren(read(address, source, CatalogLoginActivity.Provider.LANREN.cookies(address), agent), id, page);
+            return parseLanren(LanrenSession.request(context, address, source, agent), id, page);
         }
         String address = "https://www.ximalaya.com/revision/album/getTracksList?albumId=" + id
                 + "&pageNum=" + page + "&pageSize=30&sort=1";
@@ -311,6 +333,7 @@ final class EpisodeNames {
         }
         int total = result.optInt("sections", 0);
         int pages = total > 0 ? 1 + (total - 1) / LANREN_PAGE_SIZE : 0;
+        List<Integer> sections = new ArrayList<>();
         List<String> titles = new ArrayList<>(entries.length());
         String first = "";
         String last = "";
@@ -324,15 +347,46 @@ final class EpisodeNames {
             if (titles.isEmpty()) {
                 first = last;
             }
+            sections.add(entry.optInt("section", 0));
             titles.add(title);
         }
         if (titles.isEmpty() && (page == 1 || total <= 0 || page <= pages)) {
             throw new IOException("懒人听书返回空目录页，请稍后重试。");
         }
+        normalizeSections(titles, sections, (page - 1) * LANREN_PAGE_SIZE + 1);
+        for (int i = 0; i < titles.size(); i++) {
+            String raw = titles.get(i).trim();
+            if (raw.isEmpty() || raw.matches("第?\\d+[集章回]?")) {
+                android.util.Log.d("EpisodeCatalog", "仅集号或空标题 " + sections.get(i));
+            }
+        }
         return new DirectoryPage(titles, pages, first + "\n" + last);
     }
 
-    private static String read(String address, String referer, String cookies, String agent) throws IOException {
+    // Some albums include trailers. Only trust section IDs when printed numbers agree across the page.
+    static void normalizeSections(List<String> titles, List<Integer> sections, int first) {
+        if (titles.size() < 10 || sections.size() != titles.size()) return;
+        int matches = 0;
+        for (int i = 0; i < titles.size(); i++) {
+            if (sections.get(i) != first + i) return;
+            Matcher prefix = NUMBERED.matcher(titles.get(i).trim());
+            if (prefix.matches() && Integer.parseInt(prefix.group(1)) == first + i) matches++;
+        }
+        if (matches * 4 < titles.size() * 3) return;
+        for (int i = 0; i < titles.size(); i++) {
+            String raw = titles.get(i).trim();
+            Matcher prefix = NUMBERED.matcher(raw);
+            if (!prefix.matches()) prefix = SEPARATED.matcher(raw);
+            String name = prefix.matches() ? prefix.group(2).trim() : raw;
+            if (name.startsWith("第" + sections.get(i))) {
+                name = name.replaceFirst("^第" + sections.get(i) + "(?:基本|集|章|回)?[\\h：:、.．·－—-]+", "");
+            }
+            if (name.isEmpty() || name.matches("第?\\d+[集章回]?")) continue;
+            titles.set(i, "第" + sections.get(i) + "集 " + name);
+        }
+    }
+
+    static String read(String address, String referer, String cookies, String agent) throws IOException {
         HttpsURLConnection connection = (HttpsURLConnection) new URL(address).openConnection();
         try {
             connection.setConnectTimeout(10000);
@@ -357,6 +411,7 @@ final class EpisodeNames {
                     }
                     output.write(buffer, 0, length);
                 }
+                LanrenSession.acceptCookies(address, cookies, connection.getHeaderFields());
                 return new String(output.toByteArray(), StandardCharsets.UTF_8);
             }
         } finally {
@@ -384,7 +439,7 @@ final class EpisodeNames {
                 return;
             }
             String name = match.group(2).trim();
-            if (name.isEmpty() || name.length() > 150 || name.matches("^(?:到|至|[0-9０-９]).*[集章回].*$")) {
+            if (name.isEmpty() || name.length() > 150 || name.matches("^(?:到|至|[-–—~～])\\s*第?[0-9０-９]+[集章回].*$")) {
                 return;
             }
             String other = names.putIfAbsent(episode, name);

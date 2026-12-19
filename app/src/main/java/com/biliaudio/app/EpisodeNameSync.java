@@ -24,13 +24,14 @@ public final class EpisodeNameSync extends JobService {
     private static final long REFRESH_INTERVAL = 7 * DAY;
     private static final long RETRY = TimeUnit.MINUTES.toMillis(30);
     private Thread worker;
+    private Thread renewal;
 
     private record Progress(String source, String generation, int page, String first, String previous,
                             long nextRun, String message) {
         JSONObject encode() throws JSONException {
             return new JSONObject().put("source", source).put("generation", generation).put("page", page)
                     .put("first", first).put("previous", previous).put("next", nextRun).put("message", message)
-                    .put("weekly", true);
+                    .put("weekly", true).put("sectionFormat", 2);
         }
 
         static Progress decode(String raw) throws JSONException {
@@ -93,17 +94,30 @@ public final class EpisodeNameSync extends JobService {
     }
 
     static synchronized void restore(Context context, AudioLibrary library) {
+        boolean changed = false;
         for (AudioLibrary.Title book : library.titles()) {
-            String existing = library.episodeNames(book.bvid()).source();
-            if (!existing.isEmpty() && progress(context, book.bvid()) == null) {
+            EpisodeNames.Catalog catalog = library.episodeNames(book.bvid());
+            String existing = catalog.source();
+            Progress task = progress(context, book.bvid());
+            boolean repair = false;
+            if (task != null && task.source().equals(existing) && existing.startsWith("https://m.lrts.me/")
+                    && task.message().startsWith("已同步全部 ") && !catalog.names().isEmpty()
+                    && Collections.max(catalog.names().keySet()) > catalog.names().size()) {
+                try {
+                    String raw = preferences(context).getString(book.bvid(), "{}");
+                    repair = new JSONObject(raw).optInt("sectionFormat") < 2;
+                } catch (JSONException ignored) { }
+            }
+            if (!existing.isEmpty() && (task == null || repair)) {
                 try {
                     String source = EpisodeNames.source(existing);
                     save(context, book.bvid(), new Progress(source, UUID.randomUUID().toString(), 1, "", "", 0,
                             "等待同步第 1 页"));
+                    changed = true;
                 } catch (IOException | JSONException ignored) { }
             }
         }
-        schedule(context, false);
+        schedule(context, changed);
     }
 
     private static SharedPreferences preferences(Context context) {
@@ -145,6 +159,20 @@ public final class EpisodeNameSync extends JobService {
     }
 
     @Override public boolean onStartJob(JobParameters params) {
+        if (params.getJobId() == LanrenSession.JOB) {
+            renewal = new Thread(() -> {
+                LanrenSession.check(this, true);
+                Thread finished = Thread.currentThread();
+                new android.os.Handler(getMainLooper()).post(() -> {
+                    if (renewal == finished) {
+                        renewal = null;
+                        jobFinished(params, false);
+                    }
+                });
+            }, "lanren-renew");
+            renewal.start();
+            return true;
+        }
         worker = new Thread(() -> {
             try {
                 runBatch();
@@ -166,6 +194,11 @@ public final class EpisodeNameSync extends JobService {
     }
 
     @Override public boolean onStopJob(JobParameters params) {
+        if (params.getJobId() == LanrenSession.JOB) {
+            if (renewal != null) renewal.interrupt();
+            renewal = null;
+            return false;
+        }
         if (worker != null) {
             worker.interrupt();
             worker = null;

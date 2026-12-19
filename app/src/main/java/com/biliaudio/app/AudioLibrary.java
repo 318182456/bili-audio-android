@@ -88,8 +88,25 @@ final class AudioLibrary {
         }
     }
 
-    record Segment(int number, int start, int end) {}
+    record Segment(int number, int start, int end) {
+        boolean hasCaptions(List<Cue> cues) {
+            for (Cue cue : cues) {
+                if (cue.start() >= end) break;
+                if (cue.end() > start) return true;
+            }
+            return false;
+        }
+    }
     record Analysis(String source, List<Cue> cues, List<Integer> starts, boolean confirmed) {
+        Analysis withEpisode(Part part, Segment clip, List<Cue> added) {
+            if (clip.number() <= 0 || !segments(part, this).contains(clip) || clip.hasCaptions(cues)
+                    || added.isEmpty()) return this;
+            List<Cue> merged = new ArrayList<>(cues);
+            merged.addAll(added);
+            merged.sort(java.util.Comparator.comparingInt(Cue::start));
+            return new Analysis(cues.isEmpty() ? "本机转写" : source, merged, starts, confirmed);
+        }
+
         static Analysis empty() {
             return new Analysis("", Collections.emptyList(), Collections.emptyList(), false);
         }

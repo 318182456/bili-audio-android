@@ -35,6 +35,7 @@ public final class TransferService extends Service {
     static final String DOWNLOAD = "download";
     static final String SUBTITLE = "subtitle";
     static final String REDETECT_CUTS = "redetect_cuts";
+    static final String EPISODE = "episode";
     static final String TRANSCRIBE = "transcribe";
     static final String COMPACT = "compact";
     static final String CANCEL_COMPACT = "cancel_compact";
@@ -66,7 +67,7 @@ public final class TransferService extends Service {
         }
     }
     private record Job(String action, String bvid, long cid, boolean withSubtitle,
-                       AudioFiles.Compression compression, Uri folder) {
+                       AudioFiles.Compression compression, Uri folder, int episode) {
         String key() {
             return bvid + "/" + cid;
         }
@@ -202,7 +203,7 @@ public final class TransferService extends Service {
         for (long cid : parts) {
             boolean compact = COMPACT.equals(action) || intent.getBooleanExtra(EXTRA_COMPACT, false);
             Job job = new Job(action, bvid, cid, intent.getBooleanExtra(EXTRA_SUBTITLE, false),
-                    compact ? new AudioFiles.Compression() : null, intent.getData());
+                    compact ? new AudioFiles.Compression() : null, intent.getData(), intent.getIntExtra(EPISODE, 0));
             Status state = statuses.get(job.key());
             if (state == null || !state.running()) {
                 boolean audio = DOWNLOAD.equals(action);
@@ -213,7 +214,8 @@ public final class TransferService extends Service {
                     setStatus(job.key(), new Status("等待删除", true));
                     continue;
                 }
-                (audio ? downloads : localTasks).add(job);
+                if (EPISODE.equals(action)) localTasks.addFirst(job);
+                else (audio ? downloads : localTasks).add(job);
                 if (compact) {
                     setCompressionPending(job.key(), true);
                 }
@@ -295,6 +297,8 @@ public final class TransferService extends Service {
                 }
                 if (COMPACT.equals(job.action())) {
                     outcome = compactAudio(job, part, audio);
+                } else if (EPISODE.equals(job.action())) {
+                    outcome = transcribeEpisode(job, part, audio);
                 } else if (TRANSCRIBE.equals(job.action())) {
                     saveOfflineSubtitles(job, part, audio, EpisodeCuts.verifiedChapters(part));
                     outcome = "音频和字幕已就绪";
@@ -302,11 +306,8 @@ public final class TransferService extends Service {
                     outcome = redetectCuts(job, part);
                 } else {
                     boolean subtitles = SUBTITLE.equals(job.action()) || job.withSubtitle();
-                    if (subtitles) {
-                        updateSubtitles(job, part, audio);
-                    }
-                    String audioStatus = job.compact() ? compactAudio(job, part, audio) : "音频已下载";
-                    outcome = subtitles && !job.compact() ? "音频和字幕已就绪" : audioStatus;
+                    outcome = subtitles ? updateSubtitles(job, part, audio) : "音频已下载";
+                    if (job.compact()) outcome += " · " + compactAudio(job, part, audio);
                 }
             }
         } catch (IOException | JSONException | RuntimeException | LinkageError error) {
@@ -344,7 +345,7 @@ public final class TransferService extends Service {
                 AudioLibrary.catalogChanged();
             } else if (followUp && !paused && (job.withSubtitle() || job.compact())) {
                 localTasks.add(job);
-                String pending = job.withSubtitle() ? "等待字幕" : "等待压缩";
+                String pending = job.withSubtitle() ? "等待分集" : "等待压缩";
                 setStatus(job.key(), new Status("音频已下载 · " + pending, true));
             } else {
                 boolean cancelled = job.compression() != null && job.compression().cancelled();
@@ -374,23 +375,71 @@ public final class TransferService extends Service {
         if (result.confirmed()) {
             return "分集已就绪 · " + (result.starts().size() + 1) + " 集";
         }
-        if (result.cues().isEmpty()) {
-            return "待分集 · 请先获取字幕";
-        }
-        return "待分集 · 已定位 " + result.starts().size() + "/" + (part.count() - 1) + " 处";
+        return updateSubtitles(job, part, library.audio(part));
     }
 
-    private void updateSubtitles(Job job, AudioLibrary.Part part, File audio)
+    private String transcribeEpisode(Job job, AudioLibrary.Part part, File audio) throws IOException, JSONException {
+        if (!PlaybackService.wantsEpisode(part, job.episode())) return "播放位置已变化";
+        AudioLibrary.Analysis data = library.analysis(part);
+        if (part.count() > 1 && !data.confirmed()) return "待分集";
+        AudioLibrary.Segment clip = AudioLibrary.segments(part, data).stream()
+                .filter(s -> s.number() > 0 && s.number() == job.episode()).findFirst()
+                .orElseThrow(() -> new IOException("请先确认分集。"));
+        if (clip.hasCaptions(data.cues())) return "本集字幕已就绪";
+        String stage = "转写第 " + clip.number() + " 集";
+        var model = LocalTranscription.prepare(this, transcription,
+                percent -> update(job, "下载转写模型", percent), () -> startProcessing(job, stage));
+        List<AudioLibrary.Cue> cues;
+        try {
+            cues = LocalTranscription.episode(model, audio, clip, percent -> {
+                if (!PlaybackService.wantsEpisode(part, job.episode())) {
+                    throw new java.util.concurrent.CancellationException();
+                }
+                update(job, stage, percent);
+            });
+        } catch (java.util.concurrent.CancellationException changed) {
+            return "播放位置已变化";
+        }
+        BilibiliClient.checkInterrupted();
+        if (cues.isEmpty()) throw new IOException("本集未识别到语音。");
+        AudioLibrary.Analysis result = library.updateAnalysis(part, old -> old.withEpisode(part, clip, cues));
+        return clip.hasCaptions(result.cues()) ? "第 " + clip.number() + " 集字幕已就绪" : "分集已改变，请重新播放";
+    }
+
+    private String probe(Job job, AudioLibrary.Part part, File audio) throws IOException, JSONException {
+        AudioLibrary.Analysis data = library.analysis(part);
+        if (data.confirmed() || part.count() == 1) return "分集已就绪 · 播放时生成字幕";
+        startProcessing(job, "扫描分集停顿");
+        List<Integer> gaps = EpisodeProbes.scan(audio, part);
+        if (!gaps.isEmpty()) {
+            var model = LocalTranscription.prepare(this, transcription,
+                    percent -> update(job, "下载转写模型", percent), () -> startProcessing(job, "核对集号"));
+            List<Integer> cuts = EpisodeProbes.identify(audio, part, gaps, model,
+                    percent -> update(job, "核对集号", percent));
+            BilibiliClient.checkInterrupted();
+            if (!cuts.isEmpty()) {
+                library.updateAnalysis(part, old -> old.confirmed() ? old :
+                        new AudioLibrary.Analysis(old.source(), old.cues(), cuts, true));
+                return "已分为 " + part.count() + " 集";
+            }
+        }
+        return "待分集 · 未核实全部报幕，可整段播放";
+    }
+
+    private String updateSubtitles(Job job, AudioLibrary.Part part, File audio)
             throws IOException, JSONException {
-        applyKnownCuts(part);
-        if (!library.analysis(part).cues().isEmpty()) {
-            return;
+        AudioLibrary.Analysis existing = library.resolveCuts(part);
+        if (!existing.cues().isEmpty()) {
+            return existing.confirmed() ? "分集已就绪" : probe(job, part, audio);
         }
         update(job, "获取 B 站字幕", 0);
         BilibiliClient.SubtitleData subtitle;
         try {
             subtitle = client.subtitles(part);
+            android.util.Log.i("AudioTransfer", "P" + part.page() + " B站字幕条数 " + subtitle.cues().size());
         } catch (IOException | JSONException unavailable) {
+            BilibiliClient.checkInterrupted();
+            android.util.Log.w("AudioTransfer", "P" + part.page() + " B站字幕请求失败");
             subtitle = new BilibiliClient.SubtitleData("", Collections.emptyList(),
                     Collections.emptyList());
         }
@@ -401,13 +450,14 @@ public final class TransferService extends Service {
         }
         List<AudioLibrary.Cue> cues = subtitle.cues();
         if (cues.isEmpty()) {
-            saveOfflineSubtitles(job, part, audio, chapters);
-            return;
+            return probe(job, part, audio);
         }
         BilibiliClient.checkInterrupted();
         String source = subtitle.source();
-        library.updateAnalysis(part, old -> EpisodeCuts.analyze(part, source, cues, chapters, old));
+        AudioLibrary.Analysis result = library.updateAnalysis(part,
+                old -> EpisodeCuts.analyze(part, source, cues, chapters, old));
         LocalTranscription.clearCheckpoint(audio);
+        return result.confirmed() ? "音频和字幕已就绪" : probe(job, part, audio);
     }
 
     private void saveOfflineSubtitles(Job job, AudioLibrary.Part part, File audio, List<Integer> chapters)

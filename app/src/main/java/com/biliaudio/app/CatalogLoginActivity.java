@@ -80,8 +80,7 @@ public final class CatalogLoginActivity extends AudioActivity {
                         "https://m.ximalaya.com/", "https://www.ximalaya.com/revision/search",
                         "https://www.ximalaya.com/revision/album/getTracksList");
             } else {
-                AccountCookies.clear("lrts.me", login, session, "https://lrts.me/", "https://www.lrts.me/",
-                        "https://m.lrts.me/ajax/getBookMenu", "https://m.lrts.me/ajax/searchBook");
+                LanrenSession.clear(context);
                 context.getSharedPreferences("catalog_accounts", MODE_PRIVATE).edit()
                         .remove("lanren_confirmed").apply();
             }
