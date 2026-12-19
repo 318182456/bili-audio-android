@@ -12,6 +12,7 @@ final class CaptionText {
     private static final int MAX_LENGTH = 36;
     private static final int MIN_LINE_MILLIS = 700;
     private static final int MIN_PAUSE_LINE_MILLIS = 350;
+    private static final int PHRASE_PAUSE_MS = 650;
     private static final String SENTENCE_END = "。！？!?；;…";
     private static final String CLAUSE_END = SENTENCE_END + "，、,：:";
     private static final String CLOSING_QUOTES = "”’」』）》】\"'";
@@ -36,16 +37,94 @@ final class CaptionText {
         return Math.max(0, upper);
     }
 
+    // Each subtitle gap votes once per possible offset. Nearby speech starts may
+    // be unrelated, so accept only a clear peak shared by most gaps in this episode.
+    static int timingOffset(List<AudioLibrary.Cue> cues, List<Pause> pauses) {
+        final int range = 3000, step = 20, tolerance = 160;
+        int[] votes = new int[2 * range / step + 1];
+        List<Integer> gaps = new ArrayList<>();
+        for (int i = 1; i < cues.size(); i++) {
+            int at = cues.get(i).start();
+            if (at - cues.get(i - 1).end() < 300) continue;
+            gaps.add(at);
+            int next = 0;
+            for (int p = firstPauseAfter(pauses, at - range - 1); p < pauses.size(); p++) {
+                int delta = pauses.get(p).end() - at;
+                if (delta > range) break;
+                int center = (delta + range + step / 2) / step;
+                int end = Math.min(votes.length, center + tolerance / step + 1);
+                for (int bin = Math.max(next, center - tolerance / step); bin < end; bin++) {
+                    votes[bin]++;
+                }
+                next = end;
+            }
+        }
+        int best = 0;
+        for (int count : votes) best = Math.max(best, count);
+        if (best < 5 || best * 5 < gaps.size() * 3) return 0;
+        int first = 0;
+        while (votes[first] < best) first++;
+        int last = votes.length - 1;
+        while (votes[last] < best) last--;
+        int peak = (first + last) / 2;
+        if ((last - first) * step > 2 * tolerance) return 0;
+        for (int i = 0; i < votes.length; i++) {
+            if (Math.abs(i - peak) * step > 3 * tolerance && votes[i] * 4 >= best * 3) return 0;
+        }
+        int center = peak * step - range;
+        List<Integer> matches = new ArrayList<>();
+        for (int at : gaps) {
+            int target = at + center;
+            int nearest = 2 * tolerance + 1;
+            for (int p = firstPauseAfter(pauses, target - nearest); p < pauses.size(); p++) {
+                int delta = pauses.get(p).end() - target;
+                if (delta > 2 * tolerance) break;
+                if (Math.abs(delta) < Math.abs(nearest)) nearest = delta;
+            }
+            if (Math.abs(nearest) <= 2 * tolerance) matches.add(center + nearest);
+        }
+        if (matches.size() < 5) return 0;
+        Collections.sort(matches);
+        int offset = matches.get(matches.size() / 2);
+        return Math.abs(offset) < 100 || Math.abs(offset) > range ? 0 : offset;
+    }
+
+    static List<AudioLibrary.Cue> align(List<AudioLibrary.Cue> cues, List<Pause> pauses) {
+        int offset = timingOffset(cues, pauses);
+        if (offset == 0) return cues;
+        List<AudioLibrary.Cue> adjusted = new ArrayList<>(cues.size());
+        for (AudioLibrary.Cue cue : cues) {
+            int start = Math.max(0, cue.start() + offset);
+            int end = Math.max(start + 1, cue.end() + offset);
+            adjusted.add(new AudioLibrary.Cue(start, end, cue.text()));
+        }
+        return adjusted;
+    }
+
     static List<AudioLibrary.Cue> format(List<AudioLibrary.Cue> source) {
         return format(source, Collections.emptyList());
     }
 
     static List<AudioLibrary.Cue> format(List<AudioLibrary.Cue> source, List<Pause> pauses) {
+        return format(source, pauses, false);
+    }
+
+    static List<AudioLibrary.Cue> forPlayback(List<AudioLibrary.Cue> source, List<Pause> pauses) {
+        return format(source, pauses, true);
+    }
+
+    private static List<AudioLibrary.Cue> format(List<AudioLibrary.Cue> source, List<Pause> pauses,
+                                                 boolean playback) {
         List<AudioLibrary.Cue> pieces = new ArrayList<>(source.size());
-        for (AudioLibrary.Cue cue : source) {
+        for (int i = 0; i < source.size(); i++) {
+            AudioLibrary.Cue cue = source.get(i);
             String text = cue.text().replaceAll("\\s+", " ").trim();
             if (!text.isEmpty()) {
-                splitAtPauses(pieces, cue, text, pauses);
+                AudioLibrary.Cue next = playback && i + 1 < source.size() ? source.get(i + 1) : null;
+                boolean continues = next != null && next.start() >= cue.end() - 180
+                        && next.start() <= cue.end() + 400 && !pauseBetween(pauses, cue.end(), next.start())
+                        && !endsWith(text, CLAUSE_END) && !ANNOUNCEMENT.matcher(next.text()).find();
+                splitAtPauses(pieces, cue, text, pauses, playback, continues);
             }
         }
         List<AudioLibrary.Cue> result = new ArrayList<>(source.size());
@@ -75,7 +154,7 @@ final class CaptionText {
     }
 
     private static void splitAtPauses(List<AudioLibrary.Cue> result, AudioLibrary.Cue cue,
-                                      String text, List<Pause> pauses) {
+                                      String text, List<Pause> pauses, boolean playback, boolean continues) {
         int first = firstPauseAfter(pauses, cue.start());
         int last = first;
         int speech = cue.end() - cue.start();
@@ -86,7 +165,8 @@ final class CaptionText {
         int start = 0;
         int time = cue.start();
         int minChars = text.length() < 8 ? 2 : 4;
-        if (speech > 0 && last > first && text.length() >= 2 * minChars) {
+        int minTail = continues ? 2 : minChars;
+        if (speech > 0 && last > first && text.length() >= minChars + minTail) {
             BreakIterator words = BreakIterator.getWordInstance(Locale.SIMPLIFIED_CHINESE);
             words.setText(text);
             Matcher announcement = ANNOUNCEMENT.matcher(text);
@@ -105,10 +185,21 @@ final class CaptionText {
                 int target = (int) Math.round((double) spoken * text.length() / speech);
                 int end = announcementEnd > start && text.length() - announcementEnd >= 2
                         && Math.abs(target - announcementEnd) <= 2 ? announcementEnd
-                        : nearbyBoundary(words, text, Math.max(start + minChars, announcementEnd), target, minChars);
+                        : nearbyBoundary(words, text, Math.max(start + minChars, announcementEnd), target, minTail);
+                if (continues && pause.end() - onset >= PHRASE_PAUSE_MS
+                        && announcementEnd == 0 && !endsAt(text, end, CLAUSE_END)) {
+                    end = recurringTail(result, text, start + minChars, target, end);
+                }
                 while (end > start && end < text.length() && (CLAUSE_END.indexOf(text.charAt(end)) >= 0
                         || CLOSING_QUOTES.indexOf(text.charAt(end)) >= 0)) {
                     end++;
+                }
+                // A brief breath inside a sentence should not move the highlight.
+                if (playback && end > start && end != announcementEnd
+                        && pause.end() - onset < PHRASE_PAUSE_MS
+                        && text.length() - start <= MAX_LENGTH
+                        && !endsAt(text, end, CLAUSE_END)) {
+                    continue;
                 }
                 if (end > start && end < text.length()) {
                     result.add(new AudioLibrary.Cue(time, onset, text.substring(start, end).trim()));
@@ -118,6 +209,20 @@ final class CaptionText {
             }
         }
         result.add(new AudioLibrary.Cue(time, cue.end(), text.substring(start).trim()));
+    }
+
+    // A subtitle may end with the subject of the next sentence. Prefer a short
+    // phrase heard nearby when it also fits the timing of a long pause.
+    private static int recurringTail(List<AudioLibrary.Cue> previous, String text, int minimum,
+                                     int target, int fallback) {
+        for (int at = Math.max(minimum, text.length() - 4); at <= text.length() - 2; at++) {
+            if (Math.abs(at - target) > 2) continue;
+            String tail = text.substring(at);
+            for (int i = previous.size() - 1; i >= Math.max(0, previous.size() - 12); i--) {
+                if (previous.get(i).text().contains(tail)) return at;
+            }
+        }
+        return fallback;
     }
 
     private static int nearbyBoundary(BreakIterator words, String text, int minimum, int target, int minChars) {

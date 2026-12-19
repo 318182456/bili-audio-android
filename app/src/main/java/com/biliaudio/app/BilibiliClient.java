@@ -174,7 +174,7 @@ final class BilibiliClient {
         return videos;
     }
 
-    void downloadAudio(AudioLibrary.Part part, File destination, IntConsumer progress)
+    void downloadAudio(AudioLibrary.Part part, File destination, boolean upowerExclusive, IntConsumer progress)
             throws IOException, JSONException {
         if (destination.isFile()) {
             progress.accept(100);
@@ -183,15 +183,16 @@ final class BilibiliClient {
         JSONObject play = audioInfo(part);
         JSONObject dash = play.optJSONObject("dash");
         JSONArray audio = dash == null ? null : dash.optJSONArray("audio");
-        if (audio == null || audio.length() == 0) {
-            throw new IOException("B 站暂未提供独立音轨。");
-        }
         List<JSONObject> tracks = new ArrayList<>();
-        for (int index = 0; index < audio.length(); index++) {
+        for (int index = 0; audio != null && index < audio.length(); index++) {
             JSONObject track = audio.getJSONObject(index);
             if (track.optString("codecs").startsWith("mp4a")) {
                 tracks.add(track);
             }
+        }
+        if (tracks.isEmpty()) {
+            downloadMuxed(play, part, destination, upowerExclusive, progress);
+            return;
         }
         tracks.sort(Comparator.comparingInt(track -> track.optInt("bandwidth")));
         IOException failure = new IOException("音源暂不可用，请重试。");
@@ -232,6 +233,62 @@ final class BilibiliClient {
             }
         }
         throw failure;
+    }
+
+    private static void downloadMuxed(JSONObject play, AudioLibrary.Part part, File destination,
+                                      boolean upowerExclusive, IntConsumer progress) throws IOException, JSONException {
+        JSONArray streams = play.optJSONArray("durl");
+        if (streams == null || streams.length() == 0) {
+            throw new IOException("B 站暂未提供可用音轨。");
+        }
+        if (streams.length() != 1 || !play.optString("format").startsWith("mp4")) {
+            throw new IOException("暂不支持这种分段或非 MP4 音源。");
+        }
+        JSONObject stream = streams.getJSONObject(0);
+        // The response timelength can describe the full episode even for a short preview.
+        checkStreamLength(stream.optLong("length"), part.duration(), upowerExclusive);
+        long size = stream.optLong("size", 0);
+        File video = new File(destination + ".video-" + play.optInt("quality") + "-" + size + ".part");
+        File extracted = new File(destination + ".audio.part");
+        JSONArray backup = stream.optJSONArray("backup_url");
+        int count = backup == null ? 0 : backup.length();
+        for (int i = 0; i <= count; i++) {
+            checkInterrupted();
+            try {
+                download(i == 0 ? stream.getString("url") : backup.getString(i - 1),
+                        video, percent -> progress.accept(percent * 95 / 100));
+                if (size > 0 && video.length() != size) {
+                    video.delete();
+                    throw new IOException("视频文件大小不符。");
+                }
+                break;
+            } catch (IOException error) {
+                if (i == count) {
+                    throw error;
+                }
+            }
+        }
+        try {
+            progress.accept(96);
+            AudioFiles.export(video, extracted, new AudioLibrary.Segment(0, 0, Integer.MAX_VALUE));
+            AudioFiles.validateAudio(extracted, part.duration());
+            checkInterrupted();
+            if (!extracted.renameTo(destination)) {
+                throw new IOException("音轨保存失败。");
+            }
+            progress.accept(100);
+        } finally {
+            extracted.delete();
+            video.delete();
+        }
+    }
+
+    static void checkStreamLength(long length, int duration, boolean upowerExclusive) throws IOException {
+        if (length > 0 && length < duration - 4000L) {
+            throw new IOException(upowerExclusive
+                    ? "充电专属，仅返回试看。请检查 B 站登录和完整播放权限。"
+                    : "B 站仅返回部分内容，暂时无法下载完整音频。");
+        }
     }
 
     private static JSONObject audioInfo(AudioLibrary.Part part) throws IOException, JSONException {

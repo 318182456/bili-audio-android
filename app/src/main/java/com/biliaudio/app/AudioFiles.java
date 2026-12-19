@@ -127,11 +127,11 @@ final class AudioFiles {
 
     static List<AudioLibrary.Cue> formatCaptions(File audio, List<AudioLibrary.Cue> cues)
             throws IOException {
-        return formatCaptions(audio, cues, null);
+        return formatCaptions(audio, cues, false, null);
     }
 
     static List<AudioLibrary.Cue> formatCaptions(File audio, List<AudioLibrary.Cue> cues,
-                                                 Consumer<List<AudioLibrary.Cue>> opening) throws IOException {
+                                                 boolean align, Consumer<List<AudioLibrary.Cue>> opening) throws IOException {
         if (cues.isEmpty()) {
             return cues;
         }
@@ -153,7 +153,7 @@ final class AudioFiles {
                     }
                     if (ready > 0 && ready < cues.size()) {
                         detector.openingPublished = true;
-                        List<AudioLibrary.Cue> formatted = CaptionText.format(cues.subList(0, ready), detector.pauses);
+                        List<AudioLibrary.Cue> formatted = CaptionText.forPlayback(cues.subList(0, ready), detector.pauses);
                         formatted.addAll(CaptionText.format(cues.subList(ready, cues.size())));
                         opening.accept(formatted);
                     }
@@ -162,7 +162,9 @@ final class AudioFiles {
         } catch (IOException unavailable) {
             BilibiliClient.checkInterrupted();
         }
-        return CaptionText.format(cues, detector.pauses);
+        List<AudioLibrary.Cue> timed = align ? CaptionText.align(cues, detector.pauses) : cues;
+        return opening == null ? CaptionText.format(timed, detector.pauses)
+                : CaptionText.forPlayback(timed, detector.pauses);
     }
 
     private static final class PauseDetector {

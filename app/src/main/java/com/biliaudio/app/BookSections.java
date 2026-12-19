@@ -6,9 +6,9 @@ final class BookSections {
     private BookSections() {}
 
     record Entry(AudioLibrary.Part part, int segment, String name, String detail,
-                 boolean stored, int start, int end, boolean hasSubtitles) {
-        Entry(AudioLibrary.Part part, int segment, String name, String detail, boolean stored) {
-            this(part, segment, name, detail, stored, 0, part.duration(), false);
+                 boolean stored, boolean audioReady, int start, int end, boolean hasSubtitles) {
+        Entry(AudioLibrary.Part part, int segment, String name, String detail, boolean stored, boolean audioReady) {
+            this(part, segment, name, detail, stored, audioReady, 0, part.duration(), false);
         }
 
         boolean contains(long cid, int position) {

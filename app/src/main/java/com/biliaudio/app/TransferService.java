@@ -274,7 +274,7 @@ public final class TransferService extends Service {
             handled = part;
             File audio = library.audio(part);
             if (downloading) {
-                client.downloadAudio(part, audio, percent -> update(job, "下载音频", percent));
+                client.downloadAudio(part, audio, title.upowerExclusive(), percent -> update(job, "下载音频", percent));
                 BilibiliClient.checkInterrupted();
                 applyKnownCuts(part);
                 queueLocal = job.withSubtitle() || job.compact();

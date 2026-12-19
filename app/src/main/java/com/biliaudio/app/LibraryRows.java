@@ -27,15 +27,20 @@ final class LibraryRows extends ListView {
     private final Rows rows = new Rows();
     private List<BookSections.Section> books = Collections.emptyList();
     private BookSections.Section book;
+    private final Consumer<AudioLibrary.Part> play;
+    private final Consumer<AudioLibrary.Part> pause;
     private boolean selecting;
     private boolean files;
     private BookSections.Entry currentEpisode;
     private Set<AudioLibrary.Part> selected = Collections.emptySet();
 
     LibraryRows(Context context, AudioUi.Palette palette, Consumer<BookSections.Section> openBook,
-                     Consumer<BookSections.Entry> openFile) {
+                     Consumer<BookSections.Entry> openFile, Consumer<AudioLibrary.Part> play,
+                     Consumer<AudioLibrary.Part> pause) {
         super(context);
         this.palette = palette;
+        this.play = play;
+        this.pause = pause;
         setPadding(dp(20), 0, dp(20), dp(12));
         setClipToPadding(false);
         setDivider(new ColorDrawable(palette.outline()));
@@ -180,6 +185,9 @@ final class LibraryRows extends ListView {
         private final TextView status = text(12, palette.muted());
         private final TextView size = text(12, palette.muted());
 
+        private final android.widget.ImageButton action = new android.widget.ImageButton(getContext());
+        private boolean pausing;
+
         FileRow() {
             super(LibraryRows.this.getContext());
             setGravity(Gravity.CENTER_VERTICAL);
@@ -202,6 +210,14 @@ final class LibraryRows extends ListView {
             size.setGravity(Gravity.END);
             size.setPadding(dp(12), 0, 0, 0);
             addView(size, new LayoutParams(-2, -2));
+            action.setFocusable(false);
+            action.setBackground(AudioUi.clickable(getContext(), palette.subtle(), 16));
+            action.setPadding(dp(12), dp(12), dp(12), dp(12));
+            action.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            action.setOnClickListener(view -> (pausing ? pause : play).accept(entry.part()));
+            LayoutParams slot = new LayoutParams(dp(48), dp(48));
+            slot.setMarginStart(dp(6));
+            addView(action, slot);
         }
 
         private BookSections.Entry entry;
@@ -231,7 +247,16 @@ final class LibraryRows extends ListView {
                 return;
             }
             TransferService.Status job = files ? TransferService.status(entry.part()) : null;
-            String state = job != null && job.running() ? job.text() : originalStatus;
+            boolean running = job != null && job.running();
+            boolean visible = !selecting && !TransferService.isDeleting(entry.part())
+                    && (files ? running || entry.audioReady() : entry.segment() < 0);
+            if (visible && (action.getVisibility() != VISIBLE || pausing != running || action.getDrawable() == null)) {
+                pausing = running;
+                action.setImageDrawable(AudioUi.icon(running ? AudioUi.Icon.PAUSE : AudioUi.Icon.PLAY, palette.accent()));
+            }
+            action.setVisibility(visible ? VISIBLE : GONE);
+            if (visible) action.setContentDescription((running ? "暂停任务 " : "播放 ") + entry.name());
+            String state = running ? job.text() : originalStatus;
             String label = current ? "当前 · " + state : state;
             if (!TextUtils.equals(status.getText(), label)) {
                 status.setText(label);

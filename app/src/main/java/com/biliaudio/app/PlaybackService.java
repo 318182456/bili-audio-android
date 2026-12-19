@@ -128,6 +128,9 @@ public final class PlaybackService extends Service {
     private boolean resumeOnFocus;
     private boolean mix;
     private boolean preview;
+    private EpisodeSkip skipSettings = EpisodeSkip.OFF;
+    private EpisodeSkip.Bounds bounds;
+    private boolean replayOutro;
     private float volume;
     private float speed;
     private String error = "";
@@ -239,6 +242,10 @@ public final class PlaybackService extends Service {
         index = selected;
         AudioLibrary.catalogChanged();
         preview = previewing;
+        String prefix = part.bvid() + ".skip.";
+        skipSettings = new EpisodeSkip(preferences.getBoolean(prefix + "auto", false),
+                preferences.getInt(prefix + "intro", 0), preferences.getInt(prefix + "outro", 0));
+        updateBounds();
         heardThrough = history.heardThrough(part, segment());
         lastObservation = SEEK_NONE;
         if (previous != null && !previous.equals(target)) {
@@ -247,6 +254,7 @@ public final class PlaybackService extends Service {
         if (requestedIndex >= 0 || position < segment().start() || position >= segment().end()) {
             position = segment().start();
         }
+        position = Math.max(position, bounds.start());
         error = "";
         pendingSeek = position;
         wantsPlay = true;
@@ -789,11 +797,38 @@ public final class PlaybackService extends Service {
         }
     }
 
+    EpisodeSkip skipSettings() { return skipSettings; }
+
+    private void updateBounds() {
+        bounds = (preview ? EpisodeSkip.OFF : skipSettings).bounds(segment(), analysis.cues());
+        replayOutro = false;
+    }
+
+    void setSkipSettings(EpisodeSkip value) {
+        if (part == null) return;
+        String prefix = part.bvid() + ".skip.";
+        preferences.edit().putBoolean(prefix + "auto", value.automatic())
+                .putInt(prefix + "intro", value.introSeconds())
+                .putInt(prefix + "outro", value.outroSeconds()).apply();
+        skipSettings = value;
+        updateBounds();
+        if (absolutePosition() < bounds.start()) {
+            seek(bounds.start() - segment().start());
+        }
+        rescheduleTick();
+    }
+
+    private int playbackEnd() {
+        return replayOutro ? segment().end() : bounds.end();
+    }
+
     void seek(int relativeMillis) {
         if (!prepared || speakerChanging) {
             return;
         }
         int target = segment().start() + Math.max(0, Math.min(duration() - 1, relativeMillis));
+        // A deliberate seek into the outro lets the listener hear it this time.
+        replayOutro = target >= bounds.end();
         lastObservation = SEEK_NONE;
         pendingSeek = target;
         if (speaker != null) {
@@ -851,7 +886,7 @@ public final class PlaybackService extends Service {
             return;
         }
         observeListening();
-        int end = segment().start() + duration();
+        int end = Math.min(playbackEnd(), segment().start() + duration());
         boolean finished = end - heardThrough <= LISTENING_GAP_MS;
         history.save(part, segment(), heardThrough, finished);
         if (finished && history.autoCleanup() && history.allFinished(part, segments)) {
@@ -866,7 +901,7 @@ public final class PlaybackService extends Service {
                 closeIfPlaying(previousPart);
                 cleanFinishedMedia(this, previousPart);
             } else {
-                seek(0);
+                seek(bounds.start() - segment().start());
                 saveProgress();
             }
         }
@@ -1002,6 +1037,7 @@ public final class PlaybackService extends Service {
                     initialCues, aligning);
             captionTrack = initial;
             if (aligning) {
+                boolean syncAi = "B 站 AI".equals(analysis.source());
                 captionWork = captionWorker.submit(() -> {
                     Consumer<List<AudioLibrary.Cue>> publish = formatted -> main.post(() -> {
                         if (captionGeneration == generation && captionTrack != null) {
@@ -1010,7 +1046,7 @@ public final class PlaybackService extends Service {
                         }
                     });
                     try {
-                        List<AudioLibrary.Cue> result = AudioFiles.formatCaptions(audio, captions, publish);
+                        List<AudioLibrary.Cue> result = AudioFiles.formatCaptions(audio, captions, syncAi, publish);
                         CaptionTrack complete = new CaptionTrack(initial.part(), initial.start(), initial.end(),
                                 initial.version(), result, false);
                         main.post(() -> {
@@ -1047,7 +1083,7 @@ public final class PlaybackService extends Service {
                 return;
             }
             observeListening();
-            if (pendingSeek < 0 && !speakerChanging && absolutePosition() >= segment().end()) {
+            if (pendingSeek < 0 && !speakerChanging && absolutePosition() >= playbackEnd()) {
                 advance();
                 return;
             }
@@ -1063,7 +1099,7 @@ public final class PlaybackService extends Service {
                     refresh(false);
                 }
             }
-            int remaining = segment().end() - absolutePosition();
+            int remaining = playbackEnd() - absolutePosition();
             float rate = speaker == null ? Math.max(.5f, speed) : 1f;
             int maxDelay = screenInteractive ? (playerVisible ? 100 : 650) : 1000;
             int delay = Math.max(100, Math.min(maxDelay, (int) (remaining / rate)));
@@ -1076,7 +1112,7 @@ public final class PlaybackService extends Service {
             return;
         }
         int position = Math.min(segment().end(), absolutePosition());
-        if (lastObservation >= 0 && lastObservation <= heardThrough + LISTENING_GAP_MS
+        if (lastObservation >= 0 && lastObservation <= Math.max(heardThrough, bounds.start()) + LISTENING_GAP_MS
                 && position >= lastObservation) {
             heardThrough = Math.max(heardThrough, position);
         }
@@ -1093,6 +1129,9 @@ public final class PlaybackService extends Service {
             try {
                 analysis = library.analysis(part);
                 analysisVersion = version;
+                if (skipSettings.automatic() && !preview) {
+                    bounds = skipSettings.bounds(segment(), analysis.cues());
+                }
             } catch (IOException | JSONException ignored) {
                 // Playback continues with the last readable subtitles.
                 return;

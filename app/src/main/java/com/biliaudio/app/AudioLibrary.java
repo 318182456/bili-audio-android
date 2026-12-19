@@ -33,10 +33,10 @@ final class AudioLibrary {
     private static final CopyOnWriteArrayList<Runnable> catalogListeners = new CopyOnWriteArrayList<>();
     static final Pattern BVID = Pattern.compile("BV[0-9A-Za-z]{10}");
     private static final Pattern RANGE = Pattern.compile(
-            "(?:^|_|第|\\s)([0-9]{1,6})\\s*(?:集?\\s*[_–—~～-]|至|到)\\s*"
+            "(?:^|_|[a-z]-|第|\\s)([0-9]{1,6})\\s*(?:集?\\s*[_–—~～-]|至|到)\\s*"
                     + "第?([0-9]{1,6})(?:集|章|wan)?\\s*$", Pattern.CASE_INSENSITIVE);
     private static final Pattern MEDIA_FILE = Pattern.compile(
-            "^(\\d+)\\.m4a(?:\\.\\d+\\.part|\\.asr(?:\\.new|\\.bak)?|\\.compact)?$");
+            "^(\\d+)\\.m4a(?:\\.(?:\\d+|video-\\d+-\\d+|audio)\\.part|\\.asr(?:\\.new|\\.bak)?|\\.compact)?$");
 
     record Cue(int start, int end, String text) {}
 
@@ -69,7 +69,7 @@ final class AudioLibrary {
         }
     }
 
-    record Title(String bvid, String name, String cover, List<Part> parts) {
+    record Title(String bvid, String name, String cover, List<Part> parts, boolean upowerExclusive) {
         static Title fromJson(JSONObject source) throws JSONException {
             String bvid = source.getString("bvid");
             if (!BVID.matcher(bvid).matches()) {
@@ -84,7 +84,7 @@ final class AudioLibrary {
                 throw new JSONException("作品没有可用分 P");
             }
             return new Title(bvid, source.getString("title"), source.optString("pic"),
-                    Collections.unmodifiableList(parts));
+                    Collections.unmodifiableList(parts), source.optBoolean("is_upower_exclusive"));
         }
     }
 
@@ -337,7 +337,9 @@ final class AudioLibrary {
         for (int index = 0; index < entriesStarts.length(); index++) {
             starts.add(entriesStarts.getInt(index));
         }
-        return new Analysis(data.optString("source"), cues, starts, data.optBoolean("confirmed"));
+        // Older builds treated unrecognized ranges as one confirmed episode.
+        boolean confirmed = data.optBoolean("confirmed") && (part.count() == 1 || !starts.isEmpty());
+        return new Analysis(data.optString("source"), cues, starts, confirmed);
     }
 
     private void saveAnalysis(Part part, Analysis analysis) throws IOException, JSONException {

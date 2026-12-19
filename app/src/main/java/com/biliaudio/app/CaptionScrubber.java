@@ -96,6 +96,14 @@ final class CaptionScrubber extends LinearLayout {
         return preview >= 0 ? preview : position;
     }
 
+    int nextUpdateDelay(float speed) {
+        if (cues.isEmpty() || list.touching || speed <= 0) return 350;
+        int now = position + track.start();
+        int next = CaptionText.closestCue(cues, now) + 1;
+        if (next >= cues.size()) return 350;
+        return Math.max(16, Math.min(350, (int) Math.ceil((cues.get(next).start() - now) / speed)));
+    }
+
     private void followPlayback(boolean force) {
         int row = cues.isEmpty() ? position / TIME_STEP : CaptionText.closestCue(cues, position + track.start());
         row = Math.max(0, Math.min(rows.getCount() - 1, row));

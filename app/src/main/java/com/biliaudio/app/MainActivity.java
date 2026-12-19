@@ -217,6 +217,7 @@ public final class MainActivity extends AudioActivity {
     private TextView playerEpisode;
     private TextView playerTime;
     private TextView playerDuration;
+    private Button skipButton;
     private CaptionScrubber transcript;
     private ScrollView playerLanding;
     private TextView playerError;
@@ -482,7 +483,7 @@ public final class MainActivity extends AudioActivity {
         episodesEmpty = leadingLabel("正在读取剧集…", 14, palette.muted());
         episodesEmpty.setPadding(dp(20), dp(18), dp(20), dp(8));
         body.addView(episodesEmpty, new LinearLayout.LayoutParams(-1, -2));
-        episodeList = new LibraryRows(this, palette, null, this::openEpisodeEntry);
+        episodeList = new LibraryRows(this, palette, null, this::openEpisodeEntry, this::playPart, null);
         body.addView(episodeList, new LinearLayout.LayoutParams(-1, 0, 1));
     }
 
@@ -652,6 +653,12 @@ public final class MainActivity extends AudioActivity {
         LinearLayout inputRow = row();
         link = new EditText(this);
         link.setSingleLine(true);
+        link.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+        link.setOnEditorActionListener((field, action, event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_GO) return false;
+            if (loadLink.isEnabled()) loadLink.performClick();
+            return true;
+        });
         link.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         link.setHint("视频链接、短链或 BV 号");
         link.setHintTextColor(palette.muted());
@@ -689,6 +696,7 @@ public final class MainActivity extends AudioActivity {
         name.setMargins(dp(10), 0, dp(4), 0);
         books.addView(downloadBookName, name);
         AudioUi.styleButton(button(books, "切换书籍", this::chooseDownloadBook), false);
+        books.setOnClickListener(view -> chooseDownloadBook());
         frame.addView(books, new LinearLayout.LayoutParams(-1, -2));
         return frame;
     }
@@ -721,7 +729,7 @@ public final class MainActivity extends AudioActivity {
         LinearLayout summary = row();
         managedFileSummary = leadingLabel("", 14, palette.muted());
         summary.addView(managedFileSummary, new LinearLayout.LayoutParams(0, -2, 1));
-        button(summary, "书籍操作", () -> showBookActions(summary)).setTextColor(palette.accent());
+        button(summary, "书籍操作", () -> showBookActions(summary, managedSection())).setTextColor(palette.accent());
         manageDetail.addView(summary, new LinearLayout.LayoutParams(-1, -2));
         managedNameSyncStatus = leadingLabel("", 13, palette.muted());
         managedNameSyncStatus.setVisibility(View.GONE);
@@ -744,7 +752,17 @@ public final class MainActivity extends AudioActivity {
         manageEmpty.setPadding(dp(20), dp(18), dp(20), dp(8));
         body.addView(manageEmpty, new LinearLayout.LayoutParams(-1, -2));
         managedList = new LibraryRows(this, palette,
-                section -> showManagedBook(section.book().bvid()), this::openManagedFile);
+                section -> showManagedBook(section.book().bvid()), this::openManagedFile, this::playPart, this::pausePart);
+        managedList.setOnItemLongClickListener((parent, row, position, id) -> {
+            Object item = parent.getItemAtPosition(position);
+            if (item instanceof BookSections.Section section) {
+                showBookActions(row, section);
+            } else if (item instanceof BookSections.Entry entry && !manageLoading) {
+                batchManage = true;
+                openManagedFile(entry);
+            }
+            return true;
+        });
         body.addView(managedList, new LinearLayout.LayoutParams(-1, 0, 1));
 
         batchBar = row();
@@ -761,7 +779,12 @@ public final class MainActivity extends AudioActivity {
     }
 
     private void buildAccountPage(LinearLayout body) {
-        addSettingsHeading(body, "平台账号", 0);
+        LinearLayout heading = row();
+        TextView accounts = leadingLabel("平台账号", 15, palette.muted());
+        accounts.setTypeface(null, Typeface.BOLD);
+        heading.addView(accounts, new LinearLayout.LayoutParams(0, -2, 1));
+        button(heading, "刷新状态", this::refreshAccount).setTextColor(palette.accent());
+        body.addView(heading);
         LinearLayout providers = panel();
         for (PlatformAccount platform : PlatformAccount.values()) {
             LinearLayout row = settingsRow(providers, platform.icon);
@@ -774,9 +797,13 @@ public final class MainActivity extends AudioActivity {
 
         addSettingsHeading(body, "应用设置", 21);
         LinearLayout preferences = panel();
-        LinearLayout theme = settingsRow(preferences, AudioUi.Icon.SETTINGS);
-        settingText(theme, "外观", appearance(this).label);
-        AudioUi.styleButton(button(theme, "更改", this::chooseAppearance), false);
+        preferences.addView(leadingLabel("外观", 15, palette.paper()));
+        LinearLayout theme = row();
+        for (Appearance mode : Appearance.values()) {
+            Button choice = weightedButton(theme, mode.label, mode == appearance(this), () -> changeAppearance(mode));
+            choice.setSelected(mode == appearance(this));
+        }
+        preferences.addView(theme, spaced());
         LinearLayout model = settingsRow(preferences, AudioUi.Icon.DOWNLOAD);
         modelStatus = settingText(model, "离线字幕模型", "");
         refreshModelStatus();
@@ -826,19 +853,6 @@ public final class MainActivity extends AudioActivity {
         text.addView(description);
         row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
         return description;
-    }
-
-    private void chooseAppearance() {
-        Appearance[] choices = Appearance.values();
-        String[] labels = new String[choices.length];
-        for (int index = 0; index < choices.length; index++) {
-            labels[index] = choices[index].label;
-        }
-        new AlertDialog.Builder(this).setTitle("外观")
-                .setSingleChoiceItems(labels, appearance(this).ordinal(), (dialog, index) -> {
-                    dialog.dismiss();
-                    changeAppearance(choices[index]);
-                }).setNegativeButton("取消", null).show();
     }
 
     @Override protected void onStart() {
@@ -907,7 +921,10 @@ public final class MainActivity extends AudioActivity {
             updatePlayer();
             if (currentPart() != null) {
                 playerPollPending = true;
-                main.postDelayed(this, playing.playing() || playing.loading() ? 350 : 1200);
+                int delay = playing.playing()
+                        ? transcript.nextUpdateDelay(playing.speakerName() == null ? playing.speed() : 1f)
+                        : playing.loading() ? 350 : 1200;
+                main.postDelayed(this, delay);
             }
         }
     };
@@ -999,6 +1016,25 @@ public final class MainActivity extends AudioActivity {
             }
         }
         renderPart();
+        PlaybackService.LastPlayed last = episodePosition();
+        catalog.execute(() -> {
+            List<AudioLibrary.Title> books = library.titles();
+            main.post(() -> {
+                if (title != null || books.isEmpty() || isDestroyed() || isFinishing()) {
+                    return;
+                }
+                AudioLibrary.Title fallback = books.get(0);
+                if (last != null) {
+                    for (AudioLibrary.Title book : books) {
+                        if (book.bvid().equals(last.bvid())) {
+                            fallback = book;
+                            break;
+                        }
+                    }
+                }
+                select(fallback, prefs.getInt("page_" + fallback.bvid(), 1));
+            });
+        });
     }
 
     private void load(String input) {
@@ -1128,8 +1164,11 @@ public final class MainActivity extends AudioActivity {
             card.addView(download, spaced());
         }
         if (working) {
-            button(card, "暂停队列", () -> startService(new Intent(this, TransferService.class)
+            LinearLayout tasks = row();
+            weightedButton(tasks, "暂停本项", false, () -> pausePart(active));
+            weightedButton(tasks, "暂停队列", false, () -> startService(new Intent(this, TransferService.class)
                     .setAction(TransferService.PAUSE)));
+            card.addView(tasks, spaced());
         }
         if (TransferService.compressionPending(this, active)) {
             LinearLayout compression = row();
@@ -1139,6 +1178,17 @@ public final class MainActivity extends AudioActivity {
             }
             button(compression, "取消压缩", () -> cancelCompression(active));
             card.addView(compression);
+        }
+        if (audioReady && !TransferService.isDeleting(active)) {
+            LinearLayout listen = row();
+            weightedButton(listen, "立即播放", true, () -> playPart(active));
+            if (!working && active.count() > 1) {
+                if (!loaded.confirmed()) {
+                    weightedButton(listen, "重新分集", false, () -> identifyEpisodes(active));
+                }
+                weightedButton(listen, "调整分集", false, () -> editCuts(active));
+            }
+            card.addView(listen, spaced());
         }
         if (audioReady && !working) {
             LinearLayout files = row();
@@ -1267,8 +1317,7 @@ public final class MainActivity extends AudioActivity {
         return null;
     }
 
-    private void showBookActions(View anchor) {
-        BookSections.Section section = managedSection();
+    private void showBookActions(View anchor, BookSections.Section section) {
         if (section == null) {
             return;
         }
@@ -1558,7 +1607,7 @@ public final class MainActivity extends AudioActivity {
                 String detail = fileBytes > 0
                         ? state + " · " + Formatter.formatShortFileSize(this, fileBytes)
                         : state + " · " + AudioLibrary.time(source.duration());
-                entries.add(new BookSections.Entry(source, -1, source.label(), detail, stored));
+                entries.add(new BookSections.Entry(source, -1, source.label(), detail, stored, audio));
             }
             if (page == Page.MANAGE) {
                 if (fileCount == 0) {
@@ -1897,13 +1946,31 @@ public final class MainActivity extends AudioActivity {
                         + " 处分集位置" : "待分集 · 缺字幕";
                 String detail = (pending ? state : "P" + source.page() + (hasSubtitles ? "" : " · 缺字幕"))
                         + " · " + AudioLibrary.time(episode.end() - episode.start());
-                entries.add(new BookSections.Entry(source, pending ? -1 : index, number, detail, true,
+                entries.add(new BookSections.Entry(source, pending ? -1 : index, number, detail, true, true,
                         episode.start(), episode.end(), hasSubtitles));
             }
             cached = new EpisodeIndex(version, names, entries);
             episodeIndexes.put(source, cached);
         }
         return cached;
+    }
+
+    private void pausePart(AudioLibrary.Part source) {
+        requestTask(TransferService.PAUSE, source.bvid(), new long[]{source.cid()}, false, null);
+    }
+
+    private void playPart(AudioLibrary.Part source) {
+        if (!library.audio(source).isFile() || TransferService.isDeleting(source)) {
+            toast("音频暂不可用");
+            refreshBooks();
+            return;
+        }
+        if (source.equals(currentPart()) && playing.error().isEmpty()) {
+            showPage(Page.PLAYER);
+            if (!playing.playing()) playing.resume();
+        } else {
+            launchPlayback(source.bvid(), source.cid(), -1, -1);
+        }
     }
 
     private void openEpisodeEntry(BookSections.Entry entry) {
@@ -1975,7 +2042,7 @@ public final class MainActivity extends AudioActivity {
         });
         if (library.audio(source).isFile()) {
             labels.add("继续播放");
-            actions.add(() -> launchPlayback(source.bvid(), source.cid(), -1, -1));
+            actions.add(() -> playPart(source));
             labels.add("收听进度与清理");
             actions.add(() -> showListeningProgress(source));
             labels.add("手动调整分集位置");
@@ -2118,7 +2185,7 @@ public final class MainActivity extends AudioActivity {
                     if (title != null && title.bvid().equals(bvid)) {
                         title = null;
                         part = null;
-                        renderPart();
+                        restoreSelection();
                     }
                     catalog.execute(library::purgeRemovedBooks);
                     if (bvid.equals(managedBook)) {
@@ -2647,7 +2714,6 @@ public final class MainActivity extends AudioActivity {
 
     private void manageAccount(PlatformAccount platform, String status) {
         OperationSheet sheet = new OperationSheet(this, platform.label + "账号", status);
-        sheet.action(AudioUi.Icon.RETRY, "刷新状态", null, null, () -> refreshAccount(platform));
         sheet.action(AudioUi.Icon.ACCOUNT, "切换账号", "退出当前会话并打开官网", null, () -> signOut(platform, true));
         sheet.action(AudioUi.Icon.LOGOUT, "退出登录", null, null, () -> signOut(platform, false));
         sheet.show();
@@ -2713,6 +2779,9 @@ public final class MainActivity extends AudioActivity {
         playerTitle.setTypeface(null, Typeface.BOLD);
         playerTitle.setMaxLines(2);
         playerTitle.setEllipsize(TextUtils.TruncateAt.END);
+        titles.setOnClickListener(view -> showEpisodes());
+        playerCover.setOnClickListener(view -> showEpisodes());
+        playerCover.setContentDescription("打开选集");
         titles.addView(playerTitle, new LinearLayout.LayoutParams(-1, -2));
         playerEpisode = leadingLabel("", 13, palette.accent());
         playerEpisode.setMaxLines(2);
@@ -2759,7 +2828,11 @@ public final class MainActivity extends AudioActivity {
         playerDuration = label("", 12, palette.muted());
         playerTime.setTypeface(Typeface.MONOSPACE);
         playerDuration.setTypeface(Typeface.MONOSPACE);
-        timeline.addView(playerTime, new LinearLayout.LayoutParams(0, -2, 1));
+        timeline.addView(playerTime, new LinearLayout.LayoutParams(-2, -2));
+        skipButton = button(timeline, "跳过片头片尾", this::showSkipSettings);
+        skipButton.setTextSize(13);
+        skipButton.setTextColor(palette.accent());
+        skipButton.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
         timeline.addView(playerDuration, new LinearLayout.LayoutParams(-2, -2));
         controls.addView(timeline, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout play = row();
@@ -2780,7 +2853,9 @@ public final class MainActivity extends AudioActivity {
             showCaptions = !showCaptions;
             updatePlayer();
         });
-        Button forward = weightedButton(tools, "+30 秒", false, this::skipAhead);
+        Button back = weightedButton(tools, "−15 秒", false, () -> skipBy(-15_000));
+        back.setContentDescription("回退 15 秒");
+        Button forward = weightedButton(tools, "+30 秒", false, () -> skipBy(30_000));
         forward.setContentDescription("快进 30 秒");
         controls.addView(tools, new LinearLayout.LayoutParams(-1, -2));
         playerError = label("", 13, palette.accent());
@@ -2995,6 +3070,87 @@ public final class MainActivity extends AudioActivity {
         }
     }
 
+    private void showSkipSettings() {
+        PlaybackService service = playing;
+        AudioLibrary.Part source = currentPart();
+        if (source == null) return;
+        EpisodeSkip current = service.skipSettings();
+        LinearLayout body = column();
+        body.setPadding(dp(20), dp(10), dp(20), dp(6));
+        TextView book = leadingLabel("仅用于《" + service.title() + "》", 14, palette.muted());
+        book.setMaxLines(2);
+        book.setEllipsize(TextUtils.TruncateAt.END);
+        body.addView(book);
+        LinearLayout modes = row();
+        body.addView(modes, spaced());
+        TextView hint = leadingLabel("", 14, palette.muted());
+        body.addView(hint, spaced());
+        LinearLayout manual = column();
+        EditText intro = skipSeconds(manual, "片头", current.introSeconds());
+        EditText outro = skipSeconds(manual, "片尾", current.outroSeconds());
+        body.addView(manual, spaced());
+        String[] labels = {"关闭", "自动识别", "自定秒数"};
+        View.OnClickListener choose = selected -> {
+            for (int i = 0; i < modes.getChildCount(); i++) {
+                Button choice = (Button) modes.getChildAt(i);
+                choice.setSelected(choice == selected);
+                AudioUi.styleButton(choice, choice == selected);
+                choice.setPadding(dp(2), 0, dp(2), 0);
+            }
+            int mode = modes.indexOfChild(selected);
+            manual.setVisibility(mode == 2 ? View.VISIBLE : View.GONE);
+            hint.setText(mode == 0 ? "完整播放每一集。" : mode == 1
+                    ? "根据字幕跳过片头介绍和片尾推广，保留集号报幕。没有识别到的部分照常播放。"
+                    : "每集按设定秒数跳过，填 0 可关闭单项。剩余不足 5 秒时完整播放。");
+        };
+        for (String name : labels) {
+            Button mode = weightedButton(modes, name, false, () -> {});
+            mode.setOnClickListener(choose);
+        }
+        choose.onClick(modes.getChildAt(current.automatic() ? 1 : current.equals(EpisodeSkip.OFF) ? 0 : 2));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body);
+        new AlertDialog.Builder(this).setTitle("跳过片头片尾").setView(scroll)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", (dialog, which) -> {
+                    if (playing != service || currentPart() == null || !source.bvid().equals(currentPart().bvid())) {
+                        toast("当前书籍已切换，请重新设置。");
+                        return;
+                    }
+                    boolean auto = modes.getChildAt(1).isSelected();
+                    service.setSkipSettings(modes.getChildAt(0).isSelected() ? EpisodeSkip.OFF
+                            : new EpisodeSkip(auto, seconds(intro), seconds(outro)));
+                    updatePlayer();
+                }).show();
+    }
+
+    private EditText skipSeconds(LinearLayout parent, String title, int value) {
+        LinearLayout line = row();
+        line.addView(leadingLabel(title, 15, palette.paper()));
+        EditText field = input("0");
+        field.setContentDescription(title + "秒数");
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_NUMBER);
+        field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3)});
+        field.setGravity(Gravity.CENTER);
+        field.setText(String.valueOf(value));
+        field.setSelectAllOnFocus(true);
+        Button less = button(line, "−5", () -> field.setText(String.valueOf(Math.max(0, seconds(field) - 5))));
+        less.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        less.setContentDescription(title + "减少 5 秒");
+        line.addView(field, new LinearLayout.LayoutParams(0, dp(48), 1));
+        Button more = button(line, "+5", () -> field.setText(String.valueOf(Math.min(999, seconds(field) + 5))));
+        more.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        more.setContentDescription(title + "增加 5 秒");
+        line.addView(label("秒", 14, palette.muted()));
+        parent.addView(line);
+        return field;
+    }
+
+    private static int seconds(EditText field) {
+        return field.length() == 0 ? 0 : Integer.parseInt(field.getText().toString());
+    }
+
     private void showPlaybackSettings() {
         PlaybackService service = playing;
         if (service == null) {
@@ -3034,9 +3190,9 @@ public final class MainActivity extends AudioActivity {
         return playing == null ? null : playing.part();
     }
 
-    private void skipAhead() {
+    private void skipBy(int delta) {
         if (currentPart() != null) {
-            playing.seek(Math.min(playing.duration() - 1, playing.position() + 30_000));
+            playing.seek(Math.max(0, Math.min(playing.duration() - 1, playing.position() + delta)));
             updatePlayer();
         }
     }
@@ -3064,6 +3220,10 @@ public final class MainActivity extends AudioActivity {
             return;
         }
         resumeButton.setVisibility(View.GONE);
+        EpisodeSkip skip = playing.skipSettings();
+        setTextIfChanged(skipButton, skip.automatic() ? "自动跳过片头片尾"
+                : skip.equals(EpisodeSkip.OFF) ? "跳过片头片尾"
+                : "片头 " + skip.introSeconds() + "s · 片尾 " + skip.outroSeconds() + "s");
         int episode = playing.episodeNumber();
         showArtwork(playerCover, playing.artwork());
         setTextIfChanged(playerTitle, playing.title());

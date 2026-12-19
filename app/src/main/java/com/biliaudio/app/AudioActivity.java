@@ -6,8 +6,8 @@ import android.content.res.Configuration;
 
 abstract class AudioActivity extends Activity {
     enum Appearance {
-        SYSTEM("跟随系统", 0), LIGHT("手动 · 浅色", Configuration.UI_MODE_NIGHT_NO),
-        DARK("手动 · 深色", Configuration.UI_MODE_NIGHT_YES);
+        SYSTEM("跟随系统", 0), LIGHT("浅色", Configuration.UI_MODE_NIGHT_NO),
+        DARK("深色", Configuration.UI_MODE_NIGHT_YES);
 
         final String label;
         final int nightMode;

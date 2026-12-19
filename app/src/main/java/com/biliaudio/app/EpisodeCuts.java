@@ -26,6 +26,11 @@ final class EpisodeCuts {
         if (part.cid() == 41274903613L && part.bvid().equals("BV1Tv8Q6KEyw") && part.count() == 5) {
             return Arrays.asList(0, 492300, 946060, 1423940, 1899230);
         }
+        // P131 repeats the 783 announcement at the start of 784. Keep both recordings.
+        if (part.cid() == 44222842024L && part.bvid().equals("BV1XyCTzqE6r")
+                && part.first() == 781 && part.last() == 786) {
+            return Arrays.asList(0, 510550, 1007890, 1496050, 1980990, 2470710);
+        }
         return Collections.emptyList();
     }
 
@@ -85,6 +90,9 @@ final class EpisodeCuts {
                 candidates.put(episode, start);
             }
         }
+        if (part.count() >= 5 && candidates.size() == part.count() - 2) {
+            recoverMissingAnnouncement(part, cues, candidates);
+        }
         List<Integer> starts = new ArrayList<>(candidates.size());
         for (int number = part.first() + 1; number <= part.last(); number++) {
             int candidate = candidates.getOrDefault(number, -1);
@@ -95,6 +103,47 @@ final class EpisodeCuts {
         boolean complete = valid(part, starts);
         starts.sort(Integer::compare);
         return new AudioLibrary.Analysis(source, cues, starts, complete);
+    }
+
+    // Only fill one gap when every episode has the same two-part intro and all
+    // numbered boundaries agree on how long after that intro the title is spoken.
+    private static void recoverMissingAnnouncement(AudioLibrary.Part part, List<AudioLibrary.Cue> cues,
+                                                     Map<Integer, Integer> candidates) {
+        List<Integer> intros = new ArrayList<>();
+        int start = -1;
+        for (AudioLibrary.Cue cue : cues) {
+            if (cue.text().startsWith("欢迎收听")) {
+                start = cue.start();
+            }
+            if (start >= 0 && cue.text().contains("欢迎订阅") && cue.end() - start <= 30_000) {
+                intros.add(start);
+                start = -1;
+            }
+        }
+        if (intros.size() != part.count() || intros.get(0) > 5000) {
+            return;
+        }
+        List<Integer> offsets = new ArrayList<>();
+        int missing = -1;
+        for (int i = 1; i < intros.size(); i++) {
+            Integer cut = candidates.get(part.first() + i);
+            if (cut == null) {
+                missing = i;
+            } else {
+                int delay = cut - intros.get(i);
+                if (delay <= 0 || delay > 45_000) return;
+                offsets.add(delay);
+            }
+        }
+        Collections.sort(offsets);
+        if (missing < 0 || offsets.get(offsets.size() - 1) - offsets.get(0) > 1200) {
+            return;
+        }
+        // Leave half a second of lead-in so a slightly earlier announcement is audible.
+        int cut = intros.get(missing) + offsets.get(offsets.size() / 2) - 500;
+        if (cut > 0 && cut < part.duration()) {
+            candidates.put(part.first() + missing, cut);
+        }
     }
 
     private static boolean clauseStartsAt(String text, int start) {
