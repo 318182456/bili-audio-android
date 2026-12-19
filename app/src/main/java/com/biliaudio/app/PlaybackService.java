@@ -34,6 +34,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.HashMap;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -110,7 +112,20 @@ public final class PlaybackService extends Service {
     private long analysisVersion;
     private long captionCatalogVersion = -1;
     private CaptionTrack captionTrack;
+    private EpisodeNames.Catalog captionTitles = EpisodeNames.Catalog.EMPTY;
+    // Only accessed by captionWorker. Reuse pronunciation matches across the same part.
+    private AudioLibrary.Analysis indexedAnalysis;
+    private EpisodeNames.Catalog indexedTitles;
+    private CaptionNames captionNames;
+    private Map<String, String> captionEdits = Collections.emptyMap();
+    private Map<String, String> indexedEdits;
     private final LruCache<CaptionKey, CaptionTrack> alignedCaptions = new LruCache<>(8);
+    private final ExecutorService novelWorker = Executors.newSingleThreadExecutor();
+    private Future<?> novelWork;
+    private long novelVersion;
+    private String novelStatus = "";
+    String novelStatus() { return novelStatus; }
+
     private Future<?> captionWork;
     private long captionGeneration;
     private List<AudioLibrary.Segment> segments;
@@ -310,6 +325,7 @@ public final class PlaybackService extends Service {
             ready.seekTo(pendingSeek, MediaPlayer.SEEK_CLOSEST);
         } else {
             pendingSeek = SEEK_NONE;
+            saveProgress();
             if (wantsPlay) {
                 resume();
             } else {
@@ -1002,9 +1018,70 @@ public final class PlaybackService extends Service {
     private record CaptionKey(AudioLibrary.Part part, AudioLibrary.Segment clip, long version,
                               long audioModified, long audioSize) {}
 
+    private Map<String, Integer> bookNameCounts(AudioLibrary.Part source, List<AudioLibrary.Cue> cues) {
+        SharedPreferences saved = getSharedPreferences("caption_names", MODE_PRIVATE);
+        String book = source.bvid() + "/";
+        String partKey = book + source.cid() + "/";
+        Map<String, Integer> current = CaptionNames.learn(cues);
+        Map<String, Integer> previous = new HashMap<>();
+        Map<String, Integer> totals = new HashMap<>(current);
+        saved.getAll().forEach((key, value) -> {
+            if (!key.startsWith(book) || !(value instanceof Integer count)) return;
+            String name = key.substring(key.lastIndexOf('/') + 1);
+            if (key.startsWith(partKey)) previous.put(name, count);
+            else totals.merge(name, count, Integer::sum);
+        });
+        if (!current.equals(previous) && library.hasTitle(source.bvid())) {
+            SharedPreferences.Editor update = saved.edit();
+            previous.keySet().forEach(name -> update.remove(partKey + name));
+            current.forEach((name, count) -> update.putInt(partKey + name, count));
+            update.apply();
+            main.post(alignedCaptions::evictAll);
+        }
+        return totals;
+    }
+
+    private CaptionNames namesFor(AudioLibrary.Part source, AudioLibrary.Analysis data, EpisodeNames.Catalog titles, Map<String, String> edits) {
+        if (indexedAnalysis != data || indexedTitles != titles || !edits.equals(indexedEdits)) {
+            captionNames = new CaptionNames();
+            if ("本机转写".equals(data.source()) || "B 站 AI".equals(data.source())) {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    try {
+                        Map<String, Integer> totals = bookNameCounts(source, data.cues());
+                        captionNames = CaptionNames.infer(titles.names().values(), data.cues(), totals);
+                    } catch (RuntimeException unavailable) {
+                        // Playback can continue if the platform lacks a transliterator.
+                    }
+                }
+                captionNames.addBookNames(source.bvid());
+                if (library.hasTitle(source.bvid())) {
+                    new CaptionNameStore(this, source.bvid()).remember(source.cid(), captionNames.automatic());
+                }
+                captionNames.applyEdits(edits);
+            }
+            indexedEdits = edits;
+            indexedAnalysis = data;
+            indexedTitles = titles;
+        }
+        return captionNames;
+    }
+
     CaptionTrack captionTrack() {
         if (part == null) {
             return null;
+        }
+        if (captionTrack == null || captionCatalogVersion != AudioLibrary.catalogVersion()
+                || !captionTrack.part().equals(part)) {
+            EpisodeNames.Catalog titles = library.episodeNames(part.bvid());
+            Map<String, String> edits = new CaptionNameStore(this, part.bvid()).edits();
+            long version = new ReaderNovel(this, part.bvid()).version();
+            if (version != novelVersion || titles != captionTitles || !edits.equals(captionEdits)) {
+                novelVersion = version;
+                captionEdits = edits;
+                captionTitles = titles;
+                alignedCaptions.evictAll();
+                captionTrack = null;
+            }
         }
         reloadCaptions();
         AudioLibrary.Segment clip = segment();
@@ -1016,10 +1093,13 @@ public final class PlaybackService extends Service {
                 captionWork = null;
             }
             long generation = ++captionGeneration;
+            if (novelWork != null) novelWork.cancel(true);
+            boolean useNovel = novelVersion != 0 && !preview && clip.number() > 0;
+            novelStatus = novelVersion == 0 ? "" : useNovel ? "正在匹配原著" : "原著字幕需先分集";
             File audio = library.audio(part);
             CaptionKey key = new CaptionKey(part, clip, analysisVersion, audio.lastModified(), audio.length());
             CaptionTrack cached = alignedCaptions.get(key);
-            if (cached != null) {
+            if (cached != null && !useNovel) {
                 captionTrack = cached;
                 return cached;
             }
@@ -1031,28 +1111,41 @@ public final class PlaybackService extends Service {
                     }
                 }
             }
+            if (useNovel && captions.isEmpty()) novelStatus = "原著字幕需要带时间的字幕";
             boolean aligning = !captions.isEmpty() && hasOutput();
             List<AudioLibrary.Cue> initialCues = aligning ? Collections.emptyList() : CaptionText.format(captions);
             CaptionTrack initial = new CaptionTrack(part, clip.start(), clip.end(), analysisVersion,
                     initialCues, aligning);
             captionTrack = initial;
             if (aligning) {
+                int total = title.parts().stream().mapToInt(AudioLibrary.Part::last).max().orElse(1);
                 boolean syncAi = "B 站 AI".equals(analysis.source());
+                AudioLibrary.Analysis data = analysis;
+                EpisodeNames.Catalog titles = captionTitles;
+                Map<String, String> edits = captionEdits;
                 captionWork = captionWorker.submit(() -> {
-                    Consumer<List<AudioLibrary.Cue>> publish = formatted -> main.post(() -> {
-                        if (captionGeneration == generation && captionTrack != null) {
-                            captionTrack = new CaptionTrack(initial.part(), initial.start(), initial.end(),
-                                    initial.version(), formatted, false);
-                        }
-                    });
+                    CaptionNames names = namesFor(initial.part(), data, titles, edits);
+                    Consumer<List<AudioLibrary.Cue>> publish = formatted -> {
+                        List<AudioLibrary.Cue> corrected = names.apply(formatted);
+                        main.post(() -> {
+                            if (captionGeneration == generation && captionTrack != null) {
+                                captionTrack = new CaptionTrack(initial.part(), initial.start(), initial.end(),
+                                        initial.version(), corrected, false);
+                            }
+                        });
+                    };
                     try {
                         List<AudioLibrary.Cue> result = AudioFiles.formatCaptions(audio, captions, syncAi, publish);
                         CaptionTrack complete = new CaptionTrack(initial.part(), initial.start(), initial.end(),
-                                initial.version(), result, false);
+                                initial.version(), names.apply(result), false);
                         main.post(() -> {
                             if (captionGeneration == generation && captionTrack != null) {
-                                alignedCaptions.put(key, complete);
                                 captionTrack = complete;
+                                if (useNovel) {
+                                    loadNovel(generation, complete, result, titles, clip.number(), total);
+                                } else {
+                                    alignedCaptions.put(key, complete);
+                                }
                             }
                         });
                     } catch (IOException ignored) {
@@ -1062,6 +1155,33 @@ public final class PlaybackService extends Service {
             }
         }
         return captionTrack;
+    }
+
+    private void loadNovel(long generation, CaptionTrack fallback, List<AudioLibrary.Cue> spoken,
+                           EpisodeNames.Catalog titles, int episode, int total) {
+        ReaderNovel novel = new ReaderNovel(this, fallback.part().bvid());
+        novelWork = novelWorker.submit(() -> {
+            try {
+                String body = novel.window(titles.names(), episode, total);
+                NovelAlignment.Result result = NovelAlignment.align(spoken, fallback.cues(), body);
+                main.post(() -> {
+                    if (generation != captionGeneration || captionTrack != fallback || novel.version() != novelVersion) return;
+                    if (result.matched() == 0) {
+                        novelStatus = "原著未匹配，显示普通字幕";
+                    } else {
+                        captionTrack = new CaptionTrack(fallback.part(), fallback.start(), fallback.end(),
+                                fallback.version(), result.cues(), false);
+                        novelStatus = "原著字幕 · " + result.matched() + "/" + spoken.size() + " 条";
+                    }
+                });
+            } catch (IOException | JSONException | RuntimeException unavailable) {
+                main.post(() -> {
+                    if (generation == captionGeneration && captionTrack == fallback) {
+                        novelStatus = "原著暂不可用，显示普通字幕";
+                    }
+                });
+            }
+        });
     }
 
     int duration() {
@@ -1149,10 +1269,41 @@ public final class PlaybackService extends Service {
     private void saveProgress() {
         if (part != null && prepared && !preview) {
             lastProgressSave = SystemClock.elapsedRealtime();
-            preferences.edit().putString("last_bvid", part.bvid()).putLong("last_cid", part.cid())
-                    .putInt(positionKey(part.bvid(), part.cid()), absolutePosition()).apply();
+            savePosition(preferences, new LastPlayed(part.bvid(), part.cid(), absolutePosition()));
             history.save(part, segment(), heardThrough, false);
         }
+    }
+
+    static void savePosition(SharedPreferences prefs, LastPlayed position) {
+        String book = position.bvid();
+        SharedPreferences.Editor edit = prefs.edit();
+        String previous = prefs.getString("last_bvid", null);
+        if (previous != null && !previous.equals(book)) {
+            // Preserve the global bookmark from installations without per-book bookmarks.
+            edit.putLong(previous + ".last_cid", prefs.getLong("last_cid", 0));
+        }
+        edit.putString("last_bvid", book).putLong("last_cid", position.cid())
+                .putLong(book + ".last_cid", position.cid())
+                .putInt(positionKey(book, position.cid()), position.position()).apply();
+    }
+
+    static LastPlayed lastForBook(SharedPreferences prefs, AudioLibrary.Title book, AudioLibrary library) {
+        String id = book.bvid();
+        long cid = prefs.getLong(id + ".last_cid", 0);
+        if (cid == 0 && id.equals(prefs.getString("last_bvid", null))) {
+            cid = prefs.getLong("last_cid", 0);
+        }
+        // Older versions stored offsets without timestamps. Prefer the furthest available part.
+        if (cid == 0) {
+            for (int i = book.parts().size() - 1; i >= 0; i--) {
+                AudioLibrary.Part item = book.parts().get(i);
+                if (prefs.contains(positionKey(id, item.cid())) && library.audio(item).isFile()) {
+                    cid = item.cid();
+                    break;
+                }
+            }
+        }
+        return cid == 0 ? null : new LastPlayed(id, cid, prefs.getInt(positionKey(id, cid), 0));
     }
 
     static LastPlayed last(Context context) {
@@ -1274,6 +1425,7 @@ public final class PlaybackService extends Service {
 
     private void releasePlayer() {
         main.removeCallbacks(tick);
+        if (novelWork != null) novelWork.cancel(true);
         if (captionWork != null) {
             captionWork.cancel(true);
             captionWork = null;
@@ -1297,6 +1449,7 @@ public final class PlaybackService extends Service {
         detachSpeaker();
         releasePlayer();
         captionWorker.shutdownNow();
+        novelWorker.shutdownNow();
         speakerWorker.shutdown();
         unregisterReceiver(playbackEvents);
         session.release();

@@ -15,6 +15,7 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -29,6 +30,8 @@ final class LibraryRows extends ListView {
     private BookSections.Section book;
     private final Consumer<AudioLibrary.Part> play;
     private final Consumer<AudioLibrary.Part> pause;
+    private final Consumer<AudioLibrary.Part> toggleExpansion;
+    private final List<BookSections.Entry> visibleEntries = new ArrayList<>();
     private boolean selecting;
     private boolean files;
     private BookSections.Entry currentEpisode;
@@ -36,11 +39,12 @@ final class LibraryRows extends ListView {
 
     LibraryRows(Context context, AudioUi.Palette palette, Consumer<BookSections.Section> openBook,
                      Consumer<BookSections.Entry> openFile, Consumer<AudioLibrary.Part> play,
-                     Consumer<AudioLibrary.Part> pause) {
+                     Consumer<AudioLibrary.Part> pause, Consumer<AudioLibrary.Part> toggleExpansion) {
         super(context);
         this.palette = palette;
         this.play = play;
         this.pause = pause;
+        this.toggleExpansion = toggleExpansion;
         setPadding(dp(20), 0, dp(20), dp(12));
         setClipToPadding(false);
         setDivider(new ColorDrawable(palette.outline()));
@@ -50,7 +54,7 @@ final class LibraryRows extends ListView {
             if (book == null && openBook != null) {
                 openBook.accept(books.get(position));
             } else if (book != null) {
-                openFile.accept(book.entries().get(position));
+                openFile.accept(visibleEntries.get(position));
             }
         });
     }
@@ -58,6 +62,7 @@ final class LibraryRows extends ListView {
     void showBooks(List<BookSections.Section> value, boolean resetScroll) {
         if (book != null || !books.equals(value)) {
             book = null;
+            visibleEntries.clear();
             books = value;
             rows.notifyDataSetChanged();
         }
@@ -68,7 +73,7 @@ final class LibraryRows extends ListView {
 
     void showFiles(BookSections.Section value, boolean selecting, Set<AudioLibrary.Part> selected,
                    boolean resetScroll) {
-        showEntries(value, selecting, selected, null, true, resetScroll);
+        showEntries(value, selecting, selected, value.lastFile(), true, resetScroll);
     }
 
     void showEpisodes(BookSections.Section value, BookSections.Entry currentEpisode, boolean resetScroll) {
@@ -80,6 +85,13 @@ final class LibraryRows extends ListView {
         if (!Objects.equals(book, value) || this.files != files || this.selecting != selecting || !this.selected.equals(selected)
                 || !Objects.equals(this.currentEpisode, currentEpisode)) {
             book = value;
+            visibleEntries.clear();
+            if (value != null) {
+                for (BookSections.Entry entry : value.entries()) {
+                    visibleEntries.add(entry);
+                    if (files && !selecting) visibleEntries.addAll(entry.children());
+                }
+            }
             this.files = files;
             this.selecting = selecting;
             this.currentEpisode = currentEpisode;
@@ -114,13 +126,16 @@ final class LibraryRows extends ListView {
     }
 
     private final class Rows extends BaseAdapter {
-        @Override public int getCount() { return book == null ? books.size() : book.entries().size(); }
+        @Override public int getCount() { return book == null ? books.size() : visibleEntries.size(); }
         @Override public Object getItem(int position) {
-            return book == null ? books.get(position) : book.entries().get(position);
+            return book == null ? books.get(position) : visibleEntries.get(position);
         }
         @Override public long getItemId(int position) { return position; }
-        @Override public int getViewTypeCount() { return 2; }
-        @Override public int getItemViewType(int position) { return book == null ? 0 : 1; }
+        @Override public int getViewTypeCount() { return 3; }
+        @Override public int getItemViewType(int position) {
+            if (book == null) return 0;
+            return files && visibleEntries.get(position).segment() != BookSections.Entry.FILE ? 2 : 1;
+        }
 
         @Override public View getView(int position, View recycled, ViewGroup parent) {
             if (book == null) {
@@ -128,8 +143,13 @@ final class LibraryRows extends ListView {
                 row.bind(books.get(position));
                 return row;
             }
+            if (getItemViewType(position) == 2) {
+                EpisodeRow row = recycled instanceof EpisodeRow old ? old : new EpisodeRow();
+                row.bind(visibleEntries.get(position));
+                return row;
+            }
             FileRow row = recycled instanceof FileRow old ? old : new FileRow();
-            row.bind(book.entries().get(position));
+            row.bind(visibleEntries.get(position));
             return row;
         }
     }
@@ -179,6 +199,33 @@ final class LibraryRows extends ListView {
         }
     }
 
+    private final class EpisodeRow extends LinearLayout {
+        private final TextView title = text(14, palette.paper());
+        private final TextView duration = text(12, palette.muted());
+
+        EpisodeRow() {
+            super(LibraryRows.this.getContext());
+            setGravity(Gravity.CENTER_VERTICAL);
+            setMinimumHeight(dp(48));
+            setPadding(dp(24), dp(8), dp(6), dp(8));
+            title.setMaxLines(2);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            addView(title, new LayoutParams(0, -2, 1));
+            duration.setPadding(dp(10), 0, 0, 0);
+            addView(duration, new LayoutParams(-2, -2));
+        }
+
+        void bind(BookSections.Entry entry) {
+            PlaybackService.LastPlayed last = book.bookmark();
+            boolean current = last != null && entry.contains(last.cid(), last.position());
+            title.setText(entry.segment() < 0 ? entry.detail().substring(0, entry.detail().lastIndexOf(" · "))
+                    : entry.name());
+            title.setTextColor(current ? palette.accent() : palette.paper());
+            duration.setText(AudioLibrary.time(entry.end() - entry.start()));
+            setBackgroundColor(current ? palette.selected() : android.graphics.Color.TRANSPARENT);
+        }
+    }
+
     private final class FileRow extends LinearLayout {
         private final CheckBox check = new CheckBox(getContext());
         private final TextView title = text(15, palette.paper());
@@ -186,6 +233,7 @@ final class LibraryRows extends ListView {
         private final TextView size = text(12, palette.muted());
 
         private final android.widget.ImageButton action = new android.widget.ImageButton(getContext());
+        private final android.widget.ImageButton expand = new android.widget.ImageButton(getContext());
         private boolean pausing;
 
         FileRow() {
@@ -218,6 +266,13 @@ final class LibraryRows extends ListView {
             LayoutParams slot = new LayoutParams(dp(48), dp(48));
             slot.setMarginStart(dp(6));
             addView(action, slot);
+            expand.setFocusable(false);
+            expand.setBackground(AudioUi.clickable(getContext(), android.graphics.Color.TRANSPARENT, 16));
+            expand.setImageDrawable(AudioUi.icon(AudioUi.Icon.CHEVRON_RIGHT, palette.muted()));
+            expand.setPadding(dp(13), dp(13), dp(13), dp(13));
+            expand.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            expand.setOnClickListener(view -> toggleExpansion.accept(entry.part()));
+            addView(expand, new LayoutParams(dp(48), dp(48)));
         }
 
         private BookSections.Entry entry;
@@ -226,6 +281,13 @@ final class LibraryRows extends ListView {
 
         void bind(BookSections.Entry entry) {
             this.entry = entry;
+            boolean expandable = files && !selecting && entry.audioReady() && !TransferService.isDeleting(entry.part());
+            expand.setVisibility(expandable ? VISIBLE : GONE);
+            if (expandable) {
+                boolean open = !entry.children().isEmpty();
+                expand.setRotation(open ? -90 : 90);
+                expand.setContentDescription((open ? "收起" : "展开") + " P" + entry.part().page() + " 分集");
+            }
             boolean checked = selecting && selected.contains(entry.part());
             check.setVisibility(selecting ? VISIBLE : GONE);
             check.setChecked(checked);
@@ -249,7 +311,7 @@ final class LibraryRows extends ListView {
             TransferService.Status job = files ? TransferService.status(entry.part()) : null;
             boolean running = job != null && job.running();
             boolean visible = !selecting && !TransferService.isDeleting(entry.part())
-                    && (files ? running || entry.audioReady() : entry.segment() < 0);
+                    && (files ? running : entry.segment() < 0);
             if (visible && (action.getVisibility() != VISIBLE || pausing != running || action.getDrawable() == null)) {
                 pausing = running;
                 action.setImageDrawable(AudioUi.icon(running ? AudioUi.Icon.PAUSE : AudioUi.Icon.PLAY, palette.accent()));
@@ -257,7 +319,7 @@ final class LibraryRows extends ListView {
             action.setVisibility(visible ? VISIBLE : GONE);
             if (visible) action.setContentDescription((running ? "暂停任务 " : "播放 ") + entry.name());
             String state = running ? job.text() : originalStatus;
-            String label = current ? "当前 · " + state : state;
+            String label = current ? "上次听到 · " + state : state;
             if (!TextUtils.equals(status.getText(), label)) {
                 status.setText(label);
             }

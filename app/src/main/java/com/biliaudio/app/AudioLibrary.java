@@ -228,6 +228,7 @@ final class AudioLibrary {
     }
 
     static void clearBookRecords(Context context, String bvid) {
+        ReaderNovel.remove(new ReaderNovel(context, bvid));
         SharedPreferences catalog = context.getSharedPreferences("catalog", Context.MODE_PRIVATE);
         SharedPreferences.Editor selection = catalog.edit().remove("page_" + bvid);
         if (bvid.equals(catalog.getString("bvid", null))) {
@@ -240,6 +241,10 @@ final class AudioLibrary {
             positions.remove("last_bvid").remove("last_cid");
         }
         removeKeys(playback, positions, bvid + ".");
+        SharedPreferences names = context.getSharedPreferences("caption_names", Context.MODE_PRIVATE);
+        removeKeys(names, names.edit(), bvid + "/");
+        SharedPreferences groups = context.getSharedPreferences("caption_groups", Context.MODE_PRIVATE);
+        removeKeys(groups, groups.edit(), bvid + "/");
         SharedPreferences history = context.getSharedPreferences("listening_history", Context.MODE_PRIVATE);
         removeKeys(history, history.edit(), bvid + "/", "cleanup/" + bvid + "/");
         SharedPreferences compression = context.getSharedPreferences("compression_jobs", Context.MODE_PRIVATE);

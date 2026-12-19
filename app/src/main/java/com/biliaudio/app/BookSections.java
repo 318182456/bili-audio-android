@@ -6,9 +6,11 @@ final class BookSections {
     private BookSections() {}
 
     record Entry(AudioLibrary.Part part, int segment, String name, String detail,
-                 boolean stored, boolean audioReady, int start, int end, boolean hasSubtitles) {
-        Entry(AudioLibrary.Part part, int segment, String name, String detail, boolean stored, boolean audioReady) {
-            this(part, segment, name, detail, stored, audioReady, 0, part.duration(), false);
+                 boolean stored, boolean audioReady, int start, int end, boolean hasSubtitles,
+                 List<Entry> children) {
+        static final int FILE = -2; // -1 denotes an episode awaiting segmentation.
+        Entry(AudioLibrary.Part part, String detail, boolean stored, boolean audioReady, List<Entry> children) {
+            this(part, FILE, part.label(), detail, stored, audioReady, 0, part.duration(), false, children);
         }
 
         boolean contains(long cid, int position) {
@@ -28,5 +30,14 @@ final class BookSections {
     }
 
     record Section(AudioLibrary.Title book, String displayName, String summary,
-                   List<Entry> entries) {}
+                   List<Entry> entries, PlaybackService.LastPlayed bookmark) {
+        Entry lastFile() {
+            if (bookmark != null) {
+                for (Entry entry : entries) {
+                    if (entry.audioReady() && entry.part().cid() == bookmark.cid()) return entry;
+                }
+            }
+            return null;
+        }
+    }
 }

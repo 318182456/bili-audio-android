@@ -67,6 +67,7 @@ public final class MainActivity extends AudioActivity {
         DOWNLOAD("下载", AudioUi.Icon.DOWNLOAD),
         MANAGE("管理", AudioUi.Icon.MANAGE),
         ACCOUNT("账号", AudioUi.Icon.ACCOUNT),
+        NAMES("人名管理", AudioUi.Icon.MANAGE),
         EPISODES("选集", AudioUi.Icon.LIBRARY);
 
         final String label;
@@ -146,6 +147,7 @@ public final class MainActivity extends AudioActivity {
     private static final int EPISODES_PER_GROUP = 100;
     private static final String SAMPLE = "https://www.bilibili.com/video/BV1Tv8Q6KEyw/?p=1";
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService readerWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService catalog = Executors.newSingleThreadExecutor();
     private final EnumMap<Page, View> pages = new EnumMap<>(Page.class);
     private final EnumMap<Page, LinearLayout> tabs = new EnumMap<>(Page.class);
@@ -193,6 +195,7 @@ public final class MainActivity extends AudioActivity {
     private Button episodeRangeButton;
     private Button currentEpisodeButton;
     private TextView episodesEmpty;
+    private final Set<AudioLibrary.Part> expandedParts = new HashSet<>();
     private String managedBook;
     private boolean batchManage;
     private boolean manageLoading;
@@ -201,12 +204,15 @@ public final class MainActivity extends AudioActivity {
     private final Set<AudioLibrary.Part> selectedParts = new HashSet<>();
 
     private TextView pageTitle;
+    private Button playerNames;
     private ImageButton pageBack;
     private TextView downloadBookName;
     private ImageView downloadCover;
     private ScrollView downloadScroll;
     private EditText link;
     private Button loadLink;
+    private TextView readerStatus;
+    private Button readerAction;
     private TextView modelStatus;
     private TextView managedNameSyncStatus;
     private LinearLayout workspace;
@@ -265,6 +271,9 @@ public final class MainActivity extends AudioActivity {
             episodeBook = saved.getString("episode_book");
             locateCurrentEpisode = currentPage == Page.EPISODES && episodeFilter == EpisodeFilter.ALL;
             managedBook = saved.getString("managed_book");
+            nameBookId = saved.getString("name_book_id", managedBook);
+            nameTitle = saved.getString("name_book", "");
+            nameOrigin = saved.getBoolean("names_from_player") ? Page.PLAYER : Page.MANAGE;
             manageFilter = managedBook == null ? ManageFilter.ALL
                     : ManageFilter.valueOf(saved.getString("manage_filter", ManageFilter.ALL.name()));
         }
@@ -275,7 +284,9 @@ public final class MainActivity extends AudioActivity {
         LinearLayout toolbar = row();
         toolbar.setPadding(dp(16), dp(4), dp(16), dp(5));
         pageBack = iconAction(toolbar, AudioUi.Icon.BACK, "返回播放", () -> {
-            if (currentPage == Page.MANAGE) {
+            if (currentPage == Page.NAMES) {
+                showPage(nameOrigin);
+            } else if (currentPage == Page.MANAGE) {
                 showManagedBook(null);
             } else {
                 showPage(Page.PLAYER);
@@ -290,6 +301,12 @@ public final class MainActivity extends AudioActivity {
             pageTitle.setAccessibilityHeading(true);
         }
         toolbar.addView(pageTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        playerNames = button(toolbar, "人名管理", () -> {
+            AudioLibrary.Part source = currentPart();
+            if (source != null) openNames(source.bvid(), playing.title());
+        });
+        playerNames.setTextColor(palette.accent());
+        playerNames.setVisibility(View.GONE);
         base.addView(toolbar, new LinearLayout.LayoutParams(-1, -2));
         FrameLayout stack = new FrameLayout(this);
         base.addView(stack, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -299,13 +316,14 @@ public final class MainActivity extends AudioActivity {
         buildEpisodePage(addPage(stack, Page.EPISODES));
         buildDownloadPage(addPage(stack, Page.DOWNLOAD));
         buildManagePage(addPage(stack, Page.MANAGE));
+        buildNamePage(addPage(stack, Page.NAMES));
         buildAccountPage(addPage(stack, Page.ACCOUNT));
 
         LinearLayout navigation = row();
         navigation.setPadding(dp(12), dp(4), dp(12), dp(5));
         navigation.setBackgroundColor(palette.surface());
         for (Page page : Page.values()) {
-            if (page != Page.EPISODES) {
+            if (page != Page.EPISODES && page != Page.NAMES) {
                 tabs.put(page, navTile(navigation, page.icon, page.label, () -> showPage(page)));
             }
         }
@@ -375,7 +393,7 @@ public final class MainActivity extends AudioActivity {
             pages.get(item).setVisibility(selected ? View.VISIBLE : View.GONE);
             LinearLayout tab = tabs.get(item);
             if (tab != null) {
-                boolean activeTab = selected || (item == Page.PLAYER && page == Page.EPISODES);
+                boolean activeTab = selected || (item == nameOrigin && page == Page.NAMES) || (item == Page.PLAYER && page == Page.EPISODES);
                 tab.setSelected(activeTab);
                 ImageView icon = (ImageView) tab.getChildAt(0);
                 icon.setImageDrawable(AudioUi.icon(item.icon, activeTab ? palette.accent() : palette.muted()));
@@ -385,7 +403,11 @@ public final class MainActivity extends AudioActivity {
                 text.setTypeface(null, activeTab ? Typeface.BOLD : Typeface.NORMAL);
             }
         }
-        if (page == Page.ACCOUNT) {
+        if (page == Page.NAMES) {
+            nameBook.setText(nameTitle);
+            nameScroll.scrollTo(0, 0);
+            renderNameGroups();
+        } else if (page == Page.ACCOUNT) {
             refreshAccount();
         } else if (page == Page.PLAYER) {
             updatePlayer();
@@ -403,12 +425,16 @@ public final class MainActivity extends AudioActivity {
                 : currentPage == Page.PLAYER ? getString(R.string.app_name) : currentPage.label);
         pageTitle.setMaxLines(book == null ? 1 : 2);
         pageTitle.setEllipsize(TextUtils.TruncateAt.END);
-        pageBack.setVisibility(book != null || currentPage == Page.EPISODES ? View.VISIBLE : View.GONE);
-        pageBack.setContentDescription(book == null ? "返回播放" : "返回书库");
+        pageBack.setVisibility(book != null || currentPage == Page.EPISODES || currentPage == Page.NAMES ? View.VISIBLE : View.GONE);
+        pageBack.setContentDescription(currentPage == Page.NAMES && nameOrigin == Page.MANAGE
+                ? "返回书籍管理" : book == null ? "返回播放" : "返回书库");
+        playerNames.setVisibility(currentPage == Page.PLAYER && currentPart() != null ? View.VISIBLE : View.GONE);
     }
 
     @Override public void onBackPressed() {
-        if (currentPage == Page.MANAGE && managedBook != null) {
+        if (currentPage == Page.NAMES) {
+            showPage(nameOrigin);
+        } else if (currentPage == Page.MANAGE && managedBook != null) {
             if (batchManage) {
                 toggleManageSelection();
             } else {
@@ -483,7 +509,7 @@ public final class MainActivity extends AudioActivity {
         episodesEmpty = leadingLabel("正在读取剧集…", 14, palette.muted());
         episodesEmpty.setPadding(dp(20), dp(18), dp(20), dp(8));
         body.addView(episodesEmpty, new LinearLayout.LayoutParams(-1, -2));
-        episodeList = new LibraryRows(this, palette, null, this::openEpisodeEntry, this::playPart, null);
+        episodeList = new LibraryRows(this, palette, null, this::openEpisodeEntry, this::playPart, null, null);
         body.addView(episodeList, new LinearLayout.LayoutParams(-1, 0, 1));
     }
 
@@ -494,6 +520,15 @@ public final class MainActivity extends AudioActivity {
         for (int index = 0; index < choices.size(); index++) {
             BookSections.Section section = choices.get(index);
             titles[index] = section.displayName();
+            PlaybackService.LastPlayed mark = section.bookmark();
+            if (mark != null) {
+                for (BookSections.Entry entry : section.entries()) {
+                    if (entry.contains(mark.cid(), mark.position())) {
+                        titles[index] += "\n上次听到 " + progressLabel(entry, mark.position());
+                        break;
+                    }
+                }
+            }
             if (section.book().bvid().equals(episodeBook)) {
                 active = index;
             }
@@ -576,7 +611,6 @@ public final class MainActivity extends AudioActivity {
         episodeHeader.setVisibility(View.VISIBLE);
         episodeControls.setVisibility(View.VISIBLE);
         setTextIfChanged(episodeBookName, book.displayName());
-        setTextIfChanged(episodeSummary, book.summary());
         showArtwork(episodeCover, book.book().cover());
         switchEpisodeBook.setVisibility(episodeCatalog.size() > 1 ? View.VISIBLE : View.GONE);
         setTextIfChanged(episodeFilterButton, episodeFilter == EpisodeFilter.ALL ? "筛选" : "筛选 · " + episodeFilter.label);
@@ -590,11 +624,14 @@ public final class MainActivity extends AudioActivity {
                     matches.add(entry);
                 }
             }
-            visibleEpisodes = new BookSections.Section(book.book(), book.displayName(), book.summary(), matches);
+            visibleEpisodes = new BookSections.Section(book.book(), book.displayName(), book.summary(), matches, book.bookmark());
         }
         PlaybackService.LastPlayed last = episodePosition();
+        if (last == null || !episodeBook.equals(last.bvid())) {
+            last = book.bookmark();
+        }
         currentEpisode = null;
-        if (last != null && episodeBook.equals(last.bvid())) {
+        if (last != null) {
             for (BookSections.Entry entry : visibleEpisodes.entries()) {
                 if (entry.contains(last.cid(), last.position())) {
                     currentEpisode = entry;
@@ -602,6 +639,8 @@ public final class MainActivity extends AudioActivity {
                 }
             }
         }
+        setTextIfChanged(episodeSummary, currentEpisode == null ? book.summary()
+                : "上次听到 " + progressLabel(currentEpisode, last.position()) + "\n" + book.summary());
         episodeList.showEpisodes(visibleEpisodes, currentEpisode, resetScroll || changedBook);
         currentEpisodeButton.setVisibility(currentEpisode == null ? View.GONE : View.VISIBLE);
         episodeRangeButton.setVisibility(visibleEpisodes.entries().isEmpty() ? View.GONE : View.VISIBLE);
@@ -611,6 +650,16 @@ public final class MainActivity extends AudioActivity {
             locateCurrentEpisode = false;
             jumpToCurrentEpisode();
         }
+    }
+
+    private static String progressLabel(BookSections.Entry entry, int position) {
+        return progressLabel(entry.segment() < 0 ? 0 : episodeNumber(entry), entry.part().page(), position - entry.start());
+    }
+
+    private static String progressLabel(int episode, int page, int elapsed) {
+        String time = AudioLibrary.time(Math.max(0, elapsed));
+        if (time.startsWith("00:")) time = time.substring(3);
+        return (episode > 0 ? "第 " + episode + " 集" : "P" + page) + " · " + time;
     }
 
     private void jumpToCurrentEpisode() {
@@ -737,6 +786,10 @@ public final class MainActivity extends AudioActivity {
         LinearLayout controls = row();
         manageFilterButton = button(controls, "", this::chooseManageFilter);
         manageFilterButton.setTextColor(palette.accent());
+        button(controls, "人名管理", () -> {
+            BookSections.Section book = managedSection();
+            if (book != null) openNames(book.book().bvid(), book.displayName());
+        }).setTextColor(palette.accent());
         controls.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
         manageModeButton = button(controls, "批量管理", this::toggleManageSelection);
         manageModeButton.setTextColor(palette.accent());
@@ -752,14 +805,14 @@ public final class MainActivity extends AudioActivity {
         manageEmpty.setPadding(dp(20), dp(18), dp(20), dp(8));
         body.addView(manageEmpty, new LinearLayout.LayoutParams(-1, -2));
         managedList = new LibraryRows(this, palette,
-                section -> showManagedBook(section.book().bvid()), this::openManagedFile, this::playPart, this::pausePart);
+                section -> showManagedBook(section.book().bvid()), entry -> openManagedFile(entry, false),
+                this::playPart, this::pausePart, this::toggleExpandedPart);
         managedList.setOnItemLongClickListener((parent, row, position, id) -> {
             Object item = parent.getItemAtPosition(position);
             if (item instanceof BookSections.Section section) {
                 showBookActions(row, section);
-            } else if (item instanceof BookSections.Entry entry && !manageLoading) {
-                batchManage = true;
-                openManagedFile(entry);
+            } else if (item instanceof BookSections.Entry entry) {
+                openManagedFile(entry, true);
             }
             return true;
         });
@@ -793,6 +846,11 @@ public final class MainActivity extends AudioActivity {
             AudioUi.styleButton(action, false);
             accountRows.put(platform, new AccountRow(status, action));
         }
+        LinearLayout reader = settingsRow(providers, AudioUi.Icon.LIBRARY);
+        readerStatus = settingText(reader, "阅读 Reader3", "");
+        readerAction = button(reader, "配置", this::editReaderAccount);
+        AudioUi.styleButton(readerAction, false);
+        reader.setOnClickListener(v -> editReaderAccount());
         body.addView(providers, new LinearLayout.LayoutParams(-1, -2));
 
         addSettingsHeading(body, "应用设置", 21);
@@ -896,6 +954,7 @@ public final class MainActivity extends AudioActivity {
     }
 
     @Override protected void onDestroy() {
+        readerWorker.shutdownNow();
         catalog.shutdownNow();
         super.onDestroy();
     }
@@ -907,6 +966,9 @@ public final class MainActivity extends AudioActivity {
         state.putString("screen", currentPage.name());
         state.putString("manage_filter", manageFilter.name());
         state.putString("managed_book", managedBook);
+        state.putString("name_book_id", nameBookId);
+        state.putString("name_book", nameTitle);
+        state.putBoolean("names_from_player", nameOrigin == Page.PLAYER);
         state.putString("link", link.getText().toString());
         state.putString("episode_book", episodeBook);
         super.onSaveInstanceState(state);
@@ -1296,7 +1358,13 @@ public final class MainActivity extends AudioActivity {
                 }).setNegativeButton("取消", null).show();
     }
 
+    private void toggleExpandedPart(AudioLibrary.Part source) {
+        if (!expandedParts.add(source)) expandedParts.remove(source);
+        refreshBooks();
+    }
+
     private void showManagedBook(String bvid) {
+        expandedParts.clear();
         managedBook = bvid;
         batchManage = false;
         selectedParts.clear();
@@ -1325,12 +1393,19 @@ public final class MainActivity extends AudioActivity {
         PopupMenu menu = new PopupMenu(this, anchor, Gravity.END);
         menu.getMenu().add(0, 0, 0, "重命名");
         menu.getMenu().add(0, 1, 1, "关联集名");
-        menu.getMenu().add(0, 2, 2, "删除书籍");
+        menu.getMenu().add(0, 3, 2, "人名管理");
+        menu.getMenu().add(0, 4, 3, "原著字幕");
+        menu.getMenu().add(0, 2, 4, "删除书籍");
         menu.setOnMenuItemClickListener(item -> {
             switch (item.getItemId()) {
                 case 0 -> renameBook(book);
                 case 1 -> linkEpisodeNames(book);
                 case 2 -> confirmBookDeletion(book);
+                case 4 -> novelSettings(book.bvid(), section.displayName());
+                case 3 -> {
+                    if (!book.bvid().equals(managedBook)) showManagedBook(book.bvid());
+                    openNames(book.bvid(), section.displayName());
+                }
                 default -> { return false; }
             }
             return true;
@@ -1350,7 +1425,7 @@ public final class MainActivity extends AudioActivity {
             managedFileSummary.setText(book.summary());
             if (manageLoading) {
                 BookSections.Section waiting = new BookSections.Section(book.book(), book.displayName(),
-                        book.summary(), Collections.emptyList());
+                        book.summary(), Collections.emptyList(), book.bookmark());
                 managedList.showFiles(waiting, false, Collections.emptySet(), resetScroll);
             } else {
                 managedList.showFiles(book, batchManage, selectedParts, resetScroll);
@@ -1366,7 +1441,7 @@ public final class MainActivity extends AudioActivity {
         }
     }
 
-    private void openManagedFile(BookSections.Entry entry) {
+    private void openManagedFile(BookSections.Entry entry, boolean longPress) {
         BookSections.Section book = managedSection();
         if (book == null || manageLoading) {
             return;
@@ -1376,8 +1451,15 @@ public final class MainActivity extends AudioActivity {
                 selectedParts.remove(entry.part());
             }
             refreshSelection();
-        } else {
+        } else if (entry.segment() != BookSections.Entry.FILE) {
+            if (longPress) return;
+            PlaybackService.LastPlayed last = episodePosition();
+            if (last == null || !book.book().bvid().equals(last.bvid())) last = book.bookmark();
+            openEpisodeEntry(entry, last != null && entry.contains(last.cid(), last.position()));
+        } else if (longPress) {
             manageDownload(book.book(), entry);
+        } else {
+            playPart(entry.part());
         }
     }
 
@@ -1517,21 +1599,24 @@ public final class MainActivity extends AudioActivity {
         Page page = currentPage;
         ManageFilter filter = manageFilter;
         String bookId = managedBook;
+        Set<AudioLibrary.Part> expanded = new HashSet<>(expandedParts);
         loadingBooks = true;
         lastBookRefresh = SystemClock.uptimeMillis();
         lastCatalogVersion = AudioLibrary.catalogVersion();
         catalog.execute(() -> {
-            BooksResult result = collectBooks(page, filter, bookId);
+            BooksResult result = collectBooks(page, filter, bookId, expanded);
             main.post(() -> {
                 loadingBooks = false;
                 if (isFinishing() || isDestroyed()) {
                     return;
                 }
-                if (page == Page.MANAGE && (filter != manageFilter || !Objects.equals(bookId, managedBook))) {
+                if (page == Page.MANAGE && (filter != manageFilter || !Objects.equals(bookId, managedBook)
+                        || !expanded.equals(expandedParts))) {
                     refreshBooks();
                     return;
                 }
                 if (page == Page.MANAGE) {
+                    boolean locate = manageLoading && manageFilter == ManageFilter.ALL;
                     managedBooks = result.sections();
                     manageLoading = false;
                     if (managedSection() == null) {
@@ -1542,6 +1627,10 @@ public final class MainActivity extends AudioActivity {
                     managedBookCount.setText(result.sections().size() + " 本书 · "
                             + Formatter.formatShortFileSize(this, result.bytes()));
                     renderManagement(false);
+                    BookSections.Section selected = managedSection();
+                    if (locate && selected != null && selected.lastFile() != null) {
+                        managedList.setSelection(Math.max(0, selected.entries().indexOf(selected.lastFile()) - 2));
+                    }
                 } else {
                     episodeCatalog = result.sections();
                     if (currentPage == Page.EPISODES) {
@@ -1557,13 +1646,17 @@ public final class MainActivity extends AudioActivity {
         });
     }
 
-    private BooksResult collectBooks(Page page, ManageFilter selectedFilter, String bookId) {
+    private BooksResult collectBooks(Page page, ManageFilter selectedFilter, String bookId, Set<AudioLibrary.Part> expanded) {
         List<BookSections.Section> sections = new ArrayList<>();
         Set<AudioLibrary.Part> indexed = new HashSet<>();
         long total = 0;
         for (AudioLibrary.Title book : library.titles()) {
             List<BookSections.Entry> entries = new ArrayList<>();
-            EpisodeNames.Catalog names = page == Page.EPISODES ? library.episodeNames(book.bvid()) : EpisodeNames.Catalog.EMPTY;
+            EpisodeNames.Catalog names = page == Page.EPISODES || (!expanded.isEmpty() && book.bvid().equals(bookId))
+                    ? library.episodeNames(book.bvid()) : EpisodeNames.Catalog.EMPTY;
+            PlaybackService.LastPlayed bookmark = PlaybackService.lastForBook(
+                    getSharedPreferences("playback", MODE_PRIVATE), book, library);
+            String progress = "";
             Map<Long, Long> sizes = library.mediaSizes(book);
             ManageFilter filter = book.bvid().equals(bookId) ? selectedFilter : ManageFilter.ALL;
             int fileCount = 0;
@@ -1578,6 +1671,19 @@ public final class MainActivity extends AudioActivity {
                         entries.addAll(episodeIndex(source, names).entries());
                     }
                     continue;
+                }
+                if (audio && bookmark != null && bookmark.cid() == source.cid()) {
+                    try {
+                        for (AudioLibrary.Segment segment : AudioLibrary.segments(source, library.analysis(source))) {
+                            if (bookmark.position() < segment.end()) {
+                                progress = "上次听到 " + progressLabel(segment.number(), source.page(),
+                                        bookmark.position() - segment.start());
+                                break;
+                            }
+                        }
+                    } catch (IOException | JSONException ignored) {
+                        progress = "上次听到 P" + source.page();
+                    }
                 }
                 TransferService.Status job = TransferService.status(source);
                 if (!stored && job == null) {
@@ -1607,21 +1713,24 @@ public final class MainActivity extends AudioActivity {
                 String detail = fileBytes > 0
                         ? state + " · " + Formatter.formatShortFileSize(this, fileBytes)
                         : state + " · " + AudioLibrary.time(source.duration());
-                entries.add(new BookSections.Entry(source, -1, source.label(), detail, stored, audio));
+                List<BookSections.Entry> children = audio && expanded.contains(source)
+                        ? episodeIndex(source, names).entries() : Collections.emptyList();
+                entries.add(new BookSections.Entry(source, detail, stored, audio, children));
             }
             if (page == Page.MANAGE) {
                 if (fileCount == 0) {
                     continue;
                 }
                 String summary = partCount(fileCount) + " · " + Formatter.formatShortFileSize(this, bytes);
+                if (!progress.isEmpty()) summary += "\n" + progress;
                 total += bytes;
-                sections.add(new BookSections.Section(book, library.displayName(book), summary, entries));
+                sections.add(new BookSections.Section(book, library.displayName(book), summary, entries, bookmark));
             } else if (!entries.isEmpty()) {
                 entries.sort(Comparator.comparingInt(MainActivity::episodeNumber));
                 long pending = entries.stream().filter(entry -> entry.segment() < 0).count();
                 String summary = (entries.size() - pending) + " 集可播放"
                         + (pending == 0 ? "" : " · " + pending + " 段待分集");
-                sections.add(new BookSections.Section(book, library.displayName(book), summary, entries));
+                sections.add(new BookSections.Section(book, library.displayName(book), summary, entries, bookmark));
             }
         }
         if (page == Page.EPISODES) {
@@ -1661,6 +1770,137 @@ public final class MainActivity extends AudioActivity {
 
     private static int episodeNumber(BookSections.Entry entry) {
         return entry.part().first() + Math.max(0, entry.segment());
+    }
+
+    private LinearLayout nameRows;
+    private String nameBookId;
+    private String nameTitle = "";
+    private Page nameOrigin = Page.MANAGE;
+
+    private void openNames(String bvid, String title) {
+        nameOrigin = currentPage;
+        nameBookId = bvid;
+        nameTitle = title;
+        showPage(Page.NAMES);
+    }
+
+    private TextView nameBook;
+    private ScrollView nameScroll;
+
+    private void buildNamePage(LinearLayout body) {
+        body.setPadding(dp(20), 0, dp(20), 0);
+        LinearLayout header = row();
+        nameBook = leadingLabel("", 16, palette.paper());
+        nameBook.setMaxLines(2);
+        nameBook.setEllipsize(TextUtils.TruncateAt.END);
+        header.addView(nameBook, new LinearLayout.LayoutParams(0, -2, 1));
+        Button add = button(header, "添加人名", () -> editNameGroup(null));
+        AudioUi.styleButton(add, true);
+        body.addView(header, spaced());
+        body.addView(leadingLabel("点按姓名编辑错写，仅影响本书的自动字幕。", 14, palette.muted()), spaced());
+        nameScroll = new ScrollView(this);
+        nameRows = column();
+        nameScroll.addView(nameRows);
+        body.addView(nameScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+    }
+
+    private void renderNameGroups() {
+        if (nameBookId == null) return;
+        nameRows.removeAllViews();
+        var groups = new CaptionNameStore(this, nameBookId).groups();
+        if (groups.isEmpty()) {
+            TextView empty = label("暂未发现需要合并的人名\n播放时会自动整理，也可以手动添加", 15, palette.muted());
+            empty.setPadding(0, dp(56), 0, dp(28));
+            nameRows.addView(empty);
+        }
+        for (CaptionNameStore.Group group : groups.values()) {
+            LinearLayout item = row();
+            item.setBackground(AudioUi.clickable(this, palette.surface(), 14));
+            item.setPadding(dp(14), dp(12), dp(12), dp(12));
+            LinearLayout labels = column();
+            TextView name = leadingLabel(group.name(), 17, palette.paper());
+            name.setTypeface(null, Typeface.BOLD);
+            labels.addView(name);
+            String aliases = group.aliases().isEmpty() ? "已停用自动合并" : String.join("、", group.aliases());
+            TextView detail = leadingLabel(aliases, 14, palette.muted());
+            detail.setPadding(0, dp(5), 0, 0);
+            labels.addView(detail);
+            item.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView origin = label(group.edited() ? "手动" : "自动", 13, palette.accent());
+            origin.setPadding(dp(8), 0, dp(6), 0);
+            item.addView(origin);
+            ImageView arrow = new ImageView(this);
+            arrow.setImageDrawable(AudioUi.icon(AudioUi.Icon.CHEVRON_RIGHT, palette.muted()));
+            item.addView(arrow, new LinearLayout.LayoutParams(dp(18), dp(18)));
+            item.setOnClickListener(v -> editNameGroup(group));
+            nameRows.addView(item, spaced());
+        }
+    }
+
+    private void editNameGroup(CaptionNameStore.Group group) {
+        if (nameBookId == null) return;
+        CaptionNameStore store = new CaptionNameStore(this, nameBookId);
+        LinearLayout form = column();
+        form.setPadding(dp(22), dp(10), dp(22), 0);
+        form.addView(leadingLabel("正确姓名", 14, palette.accent()));
+        EditText name = input("例如 方诚");
+        name.setSingleLine(true);
+        form.addView(name);
+        form.addView(leadingLabel("字幕中的错写", 14, palette.accent()), spaced());
+        EditText aliases = input("例如 方程、方城、方成");
+        aliases.setMinLines(2);
+        aliases.setMaxLines(5);
+        aliases.setGravity(Gravity.TOP | Gravity.START);
+        form.addView(aliases);
+        if (group != null) {
+            name.setText(group.name());
+            aliases.setText(String.join("、", group.aliases()));
+        }
+        form.addView(leadingLabel("错写用顿号、空格或换行分隔。删掉某个写法即可保留原文。", 13, palette.muted()));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(group == null ? "添加人名" : "编辑人名")
+                .setView(scroll).setPositiveButton("保存", null).setNegativeButton("取消", null);
+        if (group != null && group.edited()) {
+            builder.setNeutralButton(group.automatic() ? "恢复自动" : "删除", (dialog, which) -> {
+                store.reset(group.key());
+                renderNameGroups();
+            });
+        }
+        AlertDialog dialog = builder.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String target = name.getText().toString().trim();
+            if (!target.matches("[\\p{L}·]{2,16}")) {
+                name.setError("请输入 2 到 16 个字的姓名");
+                return;
+            }
+            String key = group == null ? target : group.key();
+            Set<String> words = new java.util.TreeSet<>();
+            for (String word : aliases.getText().toString().split("[、,，;；\\s　]+")) {
+                if (word.isEmpty() || word.equals(target)) continue;
+                if (!word.matches("[\\p{L}·]{2,16}")) {
+                    aliases.setError("每个写法限 2 到 16 个字");
+                    return;
+                }
+                words.add(word);
+            }
+            if (group != null && !target.equals(group.name())) words.add(group.name());
+            if (words.isEmpty() && (group == null || !group.automatic())) {
+                aliases.setError("请添加至少一个不同的错写");
+                return;
+            }
+            for (CaptionNameStore.Group other : store.groups().values()) {
+                if (group != null && other.key().equals(key)) continue;
+                if (other.key().equals(target) || other.name().equals(target) || other.aliases().contains(target)
+                        || words.contains(other.name()) || !Collections.disjoint(words, other.aliases())) {
+                    aliases.setError("与「" + other.name() + "」重复，请先编辑该人名");
+                    return;
+                }
+            }
+            store.save(key, target, words);
+            dialog.dismiss();
+            renderNameGroups();
+        });
     }
 
     private void renameBook(AudioLibrary.Title book) {
@@ -1947,7 +2187,7 @@ public final class MainActivity extends AudioActivity {
                 String detail = (pending ? state : "P" + source.page() + (hasSubtitles ? "" : " · 缺字幕"))
                         + " · " + AudioLibrary.time(episode.end() - episode.start());
                 entries.add(new BookSections.Entry(source, pending ? -1 : index, number, detail, true, true,
-                        episode.start(), episode.end(), hasSubtitles));
+                        episode.start(), episode.end(), hasSubtitles, Collections.emptyList()));
             }
             cached = new EpisodeIndex(version, names, entries);
             episodeIndexes.put(source, cached);
@@ -1974,11 +2214,17 @@ public final class MainActivity extends AudioActivity {
     }
 
     private void openEpisodeEntry(BookSections.Entry entry) {
+        openEpisodeEntry(entry, entry.equals(currentEpisode));
+    }
+
+    private void openEpisodeEntry(BookSections.Entry entry, boolean resume) {
         AudioLibrary.Part source = entry.part();
         if (!library.audio(source).isFile()) {
             refreshBooks();
         } else if (entry.segment() < 0) {
             showPendingEpisode(source);
+        } else if (resume) {
+            playPart(source);
         } else {
             launchPlayback(source.bvid(), source.cid(), entry.segment(), -1);
         }
@@ -2667,7 +2913,101 @@ public final class MainActivity extends AudioActivity {
         submitGrouped(TransferService.EXPORT, tasks, false, directory);
     }
 
+    private void refreshReaderAccount() {
+        ReaderAccount account = ReaderAccount.load(this);
+        boolean configured = !account.token.isEmpty();
+        readerStatus.setText((configured ? "已配置" : "未配置") + " · " + Uri.parse(account.base).getAuthority());
+        readerAction.setText(configured ? "管理" : "配置");
+    }
+
+    private void openReaderAccount() {
+        showPage(Page.ACCOUNT);
+        ((ScrollView) pages.get(Page.ACCOUNT)).scrollTo(0, 0);
+        editReaderAccount();
+    }
+
+    private void editReaderAccount() {
+        ReaderAccount saved = ReaderAccount.load(this);
+        boolean configured = !saved.token.isEmpty();
+        LinearLayout form = column();
+        form.setPadding(dp(22), dp(12), dp(22), 0);
+        form.addView(leadingLabel("阅读站地址", 14, palette.accent()));
+        EditText address = input("https://…/reader3/#/");
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setText(saved.base + "#/");
+        address.setSingleLine(true);
+        form.addView(address);
+        form.addView(leadingLabel("API Token", 14, palette.accent()), spaced());
+        EditText field = input(configured ? "已保存，留空沿用原令牌" : "粘贴 API Token");
+        field.setSingleLine(true);
+        field.setSaveEnabled(false);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        form.addView(field);
+        form.addView(leadingLabel("所有书籍共用此账号。更换站点需重新输入令牌并关联原著。", 13, palette.muted()), spaced());
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle("阅读 Reader3").setView(scroll)
+                .setPositiveButton("验证并保存", null).setNegativeButton("取消", null);
+        if (configured) {
+            builder.setNeutralButton("清除账号", (d, which) -> {
+                ReaderAccount.clear(this);
+                refreshReaderAccount();
+                toast("已清除阅读账号，保留书籍关联");
+            });
+        }
+        AlertDialog dialog = builder.show();
+        Button save = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        save.setOnClickListener(v -> {
+            String base;
+            try {
+                base = ReaderAccount.normalize(address.getText().toString());
+            } catch (IllegalArgumentException invalid) {
+                address.setError("请填写有效的 HTTPS 阅读站地址");
+                return;
+            }
+            String token = field.getText().toString().trim();
+            if (token.isEmpty() && base.equals(saved.base)) token = saved.token;
+            if (token.isEmpty()) {
+                field.setError("请输入该站点的 API Token");
+                return;
+            }
+            ReaderAccount candidate = new ReaderAccount(base, token);
+            save.setEnabled(false);
+            save.setText("验证中…");
+            address.setEnabled(false);
+            field.setEnabled(false);
+            readerWorker.execute(() -> {
+                try {
+                    int count = ReaderNovel.shelf(candidate).size();
+                    main.post(() -> {
+                        if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
+                        try {
+                            candidate.save(this);
+                            dialog.dismiss();
+                            refreshReaderAccount();
+                            toast("连接成功，书架共 " + count + " 本书");
+                        } catch (IOException | JSONException failure) {
+                            dialog.dismiss();
+                            toast("保存失败，请重试");
+                        }
+                    });
+                } catch (Exception failure) {
+                    main.post(() -> {
+                        if (!dialog.isShowing()) return;
+                        save.setEnabled(true);
+                        save.setText("验证并保存");
+                        address.setEnabled(true);
+                        field.setEnabled(true);
+                        field.setError("无法读取书架，请检查地址、令牌和网络");
+                    });
+                }
+            });
+        });
+    }
+
     private void refreshAccount() {
+        refreshReaderAccount();
         refreshModelStatus();
         for (PlatformAccount platform : PlatformAccount.values()) {
             refreshAccount(platform);
@@ -2852,6 +3192,10 @@ public final class MainActivity extends AudioActivity {
         captions = weightedButton(tools, "字幕", false, () -> {
             showCaptions = !showCaptions;
             updatePlayer();
+        });
+        captions.setOnLongClickListener(v -> {
+            if (currentPart() != null) novelSettings(currentPart().bvid(), playing.title());
+            return true;
         });
         Button back = weightedButton(tools, "−15 秒", false, () -> skipBy(-15_000));
         back.setContentDescription("回退 15 秒");
@@ -3151,6 +3495,85 @@ public final class MainActivity extends AudioActivity {
         return field.length() == 0 ? 0 : Integer.parseInt(field.getText().toString());
     }
 
+    private void novelSettings(String bvid, String name) {
+        ReaderNovel novel = new ReaderNovel(this, bvid);
+        if (novel.label().isEmpty()) {
+            chooseNovel(novel, name);
+            return;
+        }
+        String[] actions = {novel.enabled() ? "切回普通字幕" : "启用原著字幕", "更换原著", "解除本书关联"};
+        new AlertDialog.Builder(this).setTitle("原著字幕 · " + novel.label())
+                .setItems(actions, (dialog, index) -> {
+                    if (index == 0) {
+                        if (!novel.enabled() && !novel.sameServer()) {
+                            chooseNovel(novel, name);
+                            return;
+                        }
+                        novel.enable(!novel.enabled());
+                        showCaptions = true;
+                        updatePlayer();
+                    } else if (index == 2) {
+                        ReaderNovel.remove(novel);
+                        updatePlayer();
+                        toast("已解除关联并清除本书的原文缓存");
+                    } else {
+                        chooseNovel(novel, name);
+                    }
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private void chooseNovel(ReaderNovel novel, String name) {
+        ReaderAccount account = ReaderAccount.load(this);
+        if (account.token.isEmpty()) {
+            openReaderAccount();
+            return;
+        }
+        AlertDialog progress = new AlertDialog.Builder(this).setMessage("正在读取阅读书架…")
+                .setNegativeButton("取消", null).show();
+        readerWorker.execute(() -> {
+            try {
+                List<ReaderNovel.Book> books = ReaderNovel.shelf(account);
+                books.sort(Comparator.comparingInt(book -> name.equals(book.name()) ? 0
+                        : name.contains(book.name()) || book.name().contains(name) ? 1 : 2));
+                main.post(() -> {
+                    if (isDestroyed() || isFinishing() || !progress.isShowing()) return;
+                    progress.dismiss();
+                    if (books.isEmpty()) {
+                        toast("阅读书架为空");
+                        return;
+                    }
+                    String[] labels = books.stream().map(book -> book.name() + " · " + book.author()).toArray(String[]::new);
+                    new AlertDialog.Builder(this).setTitle("选择原著 · " + name)
+                            .setItems(labels, (dialog, index) -> {
+                                ReaderNovel.Book selected = books.get(index);
+                                toast("正在关联 " + selected.name());
+                                readerWorker.execute(() -> {
+                                    try {
+                                        novel.connect(account, selected);
+                                        main.post(() -> {
+                                            if (isDestroyed() || isFinishing()) return;
+                                            showCaptions = true;
+                                            updatePlayer();
+                                            toast("已开启原著字幕 · " + selected.name());
+                                        });
+                                    } catch (Exception failure) {
+                                        main.post(() -> toast("无法读取原著目录，请检查网络或书源"));
+                                    }
+                                });
+                            }).setNegativeButton("取消", null).show();
+                });
+            } catch (Exception failure) {
+                main.post(() -> {
+                    if (isDestroyed() || isFinishing() || !progress.isShowing()) return;
+                    progress.dismiss();
+                    new AlertDialog.Builder(this).setMessage("无法读取书架，请检查网络和阅读令牌。")
+                            .setPositiveButton("前往账号", (d, w) -> openReaderAccount())
+                            .setNegativeButton("取消", null).show();
+                });
+            }
+        });
+    }
+
     private void showPlaybackSettings() {
         PlaybackService service = playing;
         if (service == null) {
@@ -3182,8 +3605,18 @@ public final class MainActivity extends AudioActivity {
             }
         });
         settings.addView(volume, new LinearLayout.LayoutParams(-1, -2));
-        new AlertDialog.Builder(this).setTitle("播放设置").setView(settings)
-                .setPositiveButton("完成", null).show();
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("播放设置").setView(settings)
+                .setPositiveButton("完成", null).create();
+        if (currentPart() != null) {
+            String id = currentPart().bvid();
+            String name = service.title();
+            ReaderNovel novel = new ReaderNovel(this, id);
+            button(settings, "原著字幕 · " + (novel.enabled() ? "已开启" : novel.label().isEmpty() ? "关联原著" : "已关闭"), () -> {
+                dialog.dismiss();
+                novelSettings(id, name);
+            }).setTextColor(palette.accent());
+        }
+        dialog.show();
     }
 
     private AudioLibrary.Part currentPart() {
@@ -3213,6 +3646,7 @@ public final class MainActivity extends AudioActivity {
     private void updatePlayer() {
         AudioLibrary.Part source = currentPart();
         boolean active = source != null;
+        playerNames.setVisibility(currentPage == Page.PLAYER && active ? View.VISIBLE : View.GONE);
         playerPanel.setVisibility(active ? View.VISIBLE : View.GONE);
         playerLanding.setVisibility(active ? View.GONE : View.VISIBLE);
         if (!active) {
@@ -3230,14 +3664,17 @@ public final class MainActivity extends AudioActivity {
         setTextIfChanged(playerEpisode, episode > 0 ? library.episodeNames(source.bvid()).label(episode) : source.label());
         String output = playing.speakerName();
         boolean casting = output != null;
-        setTextIfChanged(playerOutput, output == null ? "" : "投送到 " + output);
-        playerOutput.setVisibility(casting ? View.VISIBLE : View.GONE);
+
         if (casting != speakerButton.isSelected()) {
             speakerButton.setSelected(casting);
             speakerButton.setImageDrawable(AudioUi.icon(AudioUi.Icon.CAST, casting ? palette.accent() : palette.paper()));
             speakerButton.setContentDescription(casting ? "管理小爱音箱投送" : "小爱音箱投送");
         }
         PlaybackService.CaptionTrack track = playing.captionTrack();
+        String status = showCaptions ? playing.novelStatus() : "";
+        if (casting) status = "投送到 " + output + (status.isEmpty() ? "" : " · " + status);
+        setTextIfChanged(playerOutput, status);
+        playerOutput.setVisibility(status.isEmpty() ? View.GONE : View.VISIBLE);
         transcript.update(track, playing.position(), playing.duration(), showCaptions);
         if (captions.isSelected() != showCaptions) {
             captions.setSelected(showCaptions);
